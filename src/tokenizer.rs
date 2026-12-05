@@ -149,8 +149,6 @@ pub(crate) struct Tokenizer {
     num_cs_classes: i32,
 }
 
-/// The padding token, fed to rows that have finished decoding.
-pub(crate) const PAD: u32 = 0;
 /// The token that starts a sequence.
 pub(crate) const SOS: u32 = 1;
 /// The token that ends a sequence.
@@ -257,9 +255,12 @@ impl Tokenizer {
             .ok_or_else(|| anyhow!("no end token for context {context}"))
     }
 
-    /// Whether `token` starts a sequence or a context, which resets the monotonic time shift rule.
-    pub(crate) fn is_sos(&self, token: u32) -> bool {
-        token == SOS || self.context_sos.values().any(|&t| t == token)
+    /// All tokens that start a sequence or a context, which reset the monotonic time shift rule.
+    pub(crate) fn sos_tokens(&self) -> Vec<u32> {
+        let mut tokens = Vec::with_capacity(self.context_sos.len().saturating_add(1));
+        tokens.push(SOS);
+        tokens.extend(self.context_sos.values().copied());
+        tokens
     }
 
     /// The token of an unknown difficulty.

@@ -11,12 +11,13 @@
 
 use anyhow::{Result, bail};
 use burn::module::Param;
-use burn::nn::{Embedding, Linear, RmsNorm};
+use burn::nn::conv::Conv1d;
+use burn::nn::{Embedding, Linear, PaddingConfig1d, RmsNorm};
 use burn::prelude::*;
 use burn::signal::{StftOptions, stft};
 use burn::tensor::TensorData;
 use burn::tensor::activation::gelu;
-use burn::tensor::module::{attention, linear};
+use burn::tensor::module::{AttentionCache, attention, linear};
 use burn::tensor::ops::AttentionModuleOptions;
 
 use crate::audio::{FRAMES, HOP};
@@ -80,100 +81,29 @@ impl Store<'_> {
             epsilon: f64::from(RMS_EPS),
         })
     }
-}
 
-/// A convolution over time, three steps wide and padded by one step at each end, as
-/// `nn.Conv1d(kernel_size=3, padding=1)`: every output step is one row of a single matmul over
-/// its three input steps' channels.
-// ponytail: im2col rather than burn's conv1d, whose direct kernel, the only one wgpu offers,
-// takes twice as long as burn 0.21's did on the encoder's second convolution (about 160 against
-// 82 ms a batch of four windows); the matmul copies its three steps' channels first. Drop it once
-// a burn release times conv1d at or under the matmul here, which the fixtures will confirm.
-struct Conv3 {
-    /// The weight as `[3 · in, out]`: every input channel at the first step, then at the second
-    /// and the third.
-    weight: Tensor<2>,
-    /// The bias.
-    bias: Tensor<1>,
-    /// Input steps from one output step to the next.
-    stride: usize,
-}
-
-impl Conv3 {
-    /// The convolution `name` from `store`, its outputs `stride` input steps apart.
-    fn load(store: &Store, name: &str, stride: usize, device: &Device) -> Result<Self> {
-        let (values, shape) = store.0.read(&format!("{name}.weight"))?;
-        let [out, input, 3] = shape[..] else {
-            bail!("{name}.weight has shape {shape:?}, not [out, in, 3]");
-        };
-        if out == 0 || input == 0 {
-            bail!("{name}.weight has shape {shape:?}, which has no channels");
+    /// The 1D convolution `name`, three steps wide with padding 1 and `stride`.
+    fn conv1d(&self, name: &str, stride: usize, device: &Device) -> Result<Conv1d> {
+        let weight: Tensor<3> = self.get(&format!("{name}.weight"), device)?;
+        let [out, input, kernel_size] = weight.dims();
+        if kernel_size != 3 || out == 0 || input == 0 {
+            bail!("{name}.weight has shape [{out}, {input}, {kernel_size}], not [out, in, 3]");
         }
-        Ok(Self {
-            weight: Self::steps_first(&values, out, input, device),
-            bias: store.get(&format!("{name}.bias"), device)?,
+        Ok(Conv1d {
+            weight: Param::from_tensor(weight),
+            bias: Some(Param::from_tensor(
+                self.get(&format!("{name}.bias"), device)?,
+            )),
             stride,
+            kernel_size,
+            dilation: 1,
+            groups: 1,
+            padding: PaddingConfig1d::Explicit(1, 1),
         })
     }
-
-    /// `values`, a weight `[out, input, 3]` with both sizes above zero, as `[3 · input, out]`.
-    fn steps_first(values: &[f32], out: usize, input: usize, device: &Device) -> Tensor<2> {
-        let per_output = input.saturating_mul(3);
-        let rows: Vec<f32> = (0..3)
-            .flat_map(|step| {
-                (0..input).flat_map(move |channel| {
-                    values
-                        .iter()
-                        .skip(channel.saturating_mul(3).saturating_add(step))
-                        .step_by(per_output)
-                        .take(out)
-                        .copied()
-                })
-            })
-            .collect();
-        Tensor::from_data(TensorData::new(rows, [per_output, out]), device)
-    }
-
-    /// `x` of `[batch, len, in]`, `len` above zero, convolved to
-    /// `[batch, (len - 1) / stride + 1, out]`.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "tensor addition adds the bias, and the sizes are a window's steps and channels"
-    )]
-    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let [batch, len, channels] = x.dims();
-        let stride = self.stride;
-        let out_len = (len - 1).div_euclid(stride) + 1;
-        let device = x.device();
-        // A step of zeros before, and enough after that every step's strided span fits.
-        let padded = Tensor::cat(
-            vec![
-                Tensor::zeros([batch, 1, channels], &device),
-                x,
-                Tensor::zeros([batch, stride, channels], &device),
-            ],
-            1,
-        );
-        let steps = (0..3)
-            .map(|step| {
-                padded
-                    .clone()
-                    .narrow(1, step, out_len * stride)
-                    .reshape([batch, out_len, stride, channels])
-                    .narrow(2, 0, 1)
-                    .reshape([batch, out_len, channels])
-            })
-            .collect();
-        let out = self.weight.dims()[1];
-        let y = Tensor::cat(steps, 2)
-            .reshape([batch * out_len, 3 * channels])
-            .matmul(self.weight.clone())
-            + self.bias.clone().unsqueeze_dim(0);
-        y.reshape([batch, out_len, out])
-    }
 }
 
-/// Cosines and sines of the rotary embedding, `[positions, HEAD_DIM]`, as
+/// Cosines and sines of the rotary embedding, `[positions, HEAD_DIM / 2]`, as
 /// `VarWhisperRotaryEmbedding` computes them in float32.
 pub(crate) struct Rope {
     /// Cosines of each position's angles.
@@ -182,54 +112,64 @@ pub(crate) struct Rope {
     sin: Tensor<2>,
 }
 
+/// Pre-sliced `[1, 1, len, HEAD_DIM / 2]` cosines and sines shared across every layer in one pass.
+struct RopeSlice {
+    /// Cosines for the current positions.
+    cos: Tensor<4>,
+    /// Sines for the current positions.
+    sin: Tensor<4>,
+}
+
 impl Rope {
     /// The rotary embedding of `positions` positions, on `device`.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "positions and head dimensions are a few thousand at most"
     )]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "d % half is below half, the number of frequencies"
-    )]
     fn new(positions: usize, device: &Device) -> Self {
         let half = HEAD_DIM.div_euclid(2);
         let inv_freq: Vec<f32> = (0..half)
             .map(|i| 1.0 / ROPE_THETA.powf(dim_float(2 * i) / dim_float(HEAD_DIM)))
             .collect();
-        let mut cos = Vec::with_capacity(positions * HEAD_DIM);
-        let mut sin = Vec::with_capacity(positions * HEAD_DIM);
+        let mut cos = Vec::with_capacity(positions * half);
+        let mut sin = Vec::with_capacity(positions * half);
         for p in 0..positions {
-            for d in 0..HEAD_DIM {
-                let angle = dim_float(p) * inv_freq[d % half];
+            let pos = dim_float(p);
+            for &freq in &inv_freq {
+                let angle = pos * freq;
                 cos.push(angle.cos());
                 sin.push(angle.sin());
             }
         }
         Self {
-            cos: Tensor::from_data(TensorData::new(cos, [positions, HEAD_DIM]), device),
-            sin: Tensor::from_data(TensorData::new(sin, [positions, HEAD_DIM]), device),
+            cos: Tensor::from_data(TensorData::new(cos, [positions, half]), device),
+            sin: Tensor::from_data(TensorData::new(sin, [positions, half]), device),
         }
     }
 
-    /// `x` of `[batch, heads, len, HEAD_DIM]` at positions `start..start + len`, rotated.
+    /// The cosines and sines for positions `start..start + len`, broadcast-ready for
+    /// `[batch, heads, len, HEAD_DIM / 2]`.
+    fn slice(&self, start: usize, len: usize) -> RopeSlice {
+        RopeSlice {
+            cos: self.cos.clone().narrow(0, start, len).unsqueeze::<4>(),
+            sin: self.sin.clone().narrow(0, start, len).unsqueeze::<4>(),
+        }
+    }
+}
+
+impl RopeSlice {
+    /// `x` of `[batch, heads, len, HEAD_DIM]` rotated with the pre-sliced angles.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "tensor arithmetic rotates each pair of features"
     )]
-    fn apply(&self, x: Tensor<4>, start: usize) -> Tensor<4> {
-        let len = x.dims()[2];
-        let cos = self.cos.clone().narrow(0, start, len).unsqueeze::<4>();
-        let sin = self.sin.clone().narrow(0, start, len).unsqueeze::<4>();
+    fn apply(&self, x: Tensor<4>) -> Tensor<4> {
         let half = HEAD_DIM.div_euclid(2);
-        let rotated = Tensor::cat(
-            vec![
-                x.clone().narrow(3, half, half).neg(),
-                x.clone().narrow(3, 0, half),
-            ],
-            3,
-        );
-        x * cos + rotated * sin
+        let x1 = x.clone().narrow(3, 0, half);
+        let x2 = x.narrow(3, half, half);
+        let out1 = x1.clone() * self.cos.clone() - x2.clone() * self.sin.clone();
+        let out2 = x2 * self.cos.clone() + x1 * self.sin.clone();
+        Tensor::cat(vec![out1, out2], 3)
     }
 }
 
@@ -264,19 +204,6 @@ fn merge(x: Tensor<4>) -> Tensor<3> {
     x.swap_dims(1, 2).reshape([batch, len, D_MODEL])
 }
 
-/// Attention options, masked to earlier positions if `is_causal`.
-fn causal(is_causal: bool) -> AttentionModuleOptions {
-    AttentionModuleOptions {
-        is_causal,
-        // ponytail: the default scale, `1/√HEAD_DIM`, given explicitly, which makes burn-cubecl
-        // run its plain matmul-and-softmax attention: since burn 0.22 its tuner leaves that out
-        // for the encoder's 1024 positions, and on wgpu the flash kernel it runs instead takes
-        // three times as long (40.5 against 12.8 ms a layer). Drop it once a flash kernel wins.
-        scale: Some(1.0 / f64::from(dim_float(HEAD_DIM)).sqrt()),
-        ..AttentionModuleOptions::default()
-    }
-}
-
 /// Self-attention, its query, key and value projections packed in one.
 struct SelfAttention {
     /// The query, key and value projections, packed.
@@ -294,10 +221,10 @@ impl SelfAttention {
         })
     }
 
-    /// Queries, keys and values of `x` at positions from `start`, the first two rotated.
-    fn qkv(&self, x: Tensor<3>, rope: &Rope, start: usize) -> [Tensor<4>; 3] {
+    /// Queries, keys and values of `x`, the first two rotated with `rope`.
+    fn qkv(&self, x: Tensor<3>, rope: &RopeSlice) -> [Tensor<4>; 3] {
         let [q, k, v] = heads(&self.wqkv.forward(x));
-        [rope.apply(q, start), rope.apply(k, start), v]
+        [rope.apply(q), rope.apply(k), v]
     }
 }
 
@@ -352,9 +279,9 @@ pub(crate) struct Model {
     /// The Hann window each FFT is taken through.
     hann: Tensor<1>,
     /// The first convolution, from mel bands to `D_MODEL` channels.
-    conv1: Conv3,
+    conv1: Conv1d,
     /// The second convolution, which halves the steps.
-    conv2: Conv3,
+    conv2: Conv1d,
     /// The encoder's layers.
     encoder_layers: Vec<EncoderLayer>,
     /// The norm after the encoder's layers.
@@ -448,8 +375,8 @@ impl Model {
         Ok(Self {
             mel_fb,
             hann,
-            conv1: Conv3::load(&store, &format!("{enc}.conv1"), 1, device)?,
-            conv2: Conv3::load(&store, &format!("{enc}.conv2"), 2, device)?,
+            conv1: store.conv1d(&format!("{enc}.conv1"), 1, device)?,
+            conv2: store.conv1d(&format!("{enc}.conv2"), 2, device)?,
             encoder_layers,
             encoder_norm: store.rms_norm(&format!("{enc}.layer_norm"), device)?,
             decoder_embedder: Embedding {
@@ -479,15 +406,14 @@ impl Model {
     pub(crate) fn encode(&self, samples: Tensor<2>) -> Tensor<3> {
         let power = power_spectrogram(samples, self.hann.clone());
         let mel = linear(power, self.mel_fb.clone(), None).log1p();
-        let conv = gelu(self.conv1.forward(mel));
-        let mut h = gelu(self.conv2.forward(conv));
+        let conv = gelu(self.conv1.forward(mel.swap_dims(1, 2)));
+        let mut h = gelu(self.conv2.forward(conv)).swap_dims(1, 2);
+        let rope = self.enc_rope.slice(0, h.dims()[1]);
         for layer in &self.encoder_layers {
-            let [q, k, v] = layer.self_attn.qkv(
-                layer.self_attn_layer_norm.forward(h.clone()),
-                &self.enc_rope,
-                0,
-            );
-            let attn = attention(q, k, v, None, None, causal(false));
+            let [q, k, v] = layer
+                .self_attn
+                .qkv(layer.self_attn_layer_norm.forward(h.clone()), &rope);
+            let attn = attention(q, k, v, None, None, None, AttentionModuleOptions::default());
             h = h + layer.self_attn.wo.forward(merge(attn));
             let ff = layer.fc2.forward(gelu(
                 layer.fc1.forward(layer.final_layer_norm.forward(h.clone())),
@@ -524,32 +450,44 @@ impl Model {
         capacity: usize,
     ) -> (Tensor<2>, Cache) {
         let len = tokens.len().div_euclid(batch);
-        let capacity = capacity.max(len);
+        let capacity = capacity.max(len).next_multiple_of(32);
         let mut h = self.embed(tokens, batch);
+        let rope = self.dec_rope.slice(0, len);
         let mut cache = Cache {
-            cross: Vec::new(),
-            keys: Vec::new(),
-            values: Vec::new(),
+            cross: Vec::with_capacity(self.decoder_layers.len()),
+            keys: Vec::with_capacity(self.decoder_layers.len()),
+            values: Vec::with_capacity(self.decoder_layers.len()),
             len,
             capacity,
         };
+        let prefix = [0..batch, 0..HEADS, 0..len, 0..HEAD_DIM];
         for layer in &self.decoder_layers {
-            let [q, k, v] = layer.self_attn.qkv(
-                layer.self_attn_layer_norm.forward(h.clone()),
-                &self.dec_rope,
-                0,
+            let [q, k, v] = layer
+                .self_attn
+                .qkv(layer.self_attn_layer_norm.forward(h.clone()), &rope);
+            let attn = attention(
+                q,
+                k.clone(),
+                v.clone(),
+                None,
+                None,
+                None,
+                AttentionModuleOptions {
+                    is_causal: true,
+                    ..AttentionModuleOptions::default()
+                },
             );
-            let attn = attention(q, k.clone(), v.clone(), None, None, causal(true));
             h = h + layer.self_attn.wo.forward(merge(attn));
-            let zeros = Tensor::<4>::zeros([batch, HEADS, capacity, HEAD_DIM], &self.device);
+            // Separate zero buffers keep refcount 1 for in-place slice_assign and prevent NaNs
+            // in the unused tail on backends whose cache attention masks full-capacity values.
             cache.keys.push(
-                zeros
-                    .clone()
-                    .slice_assign([0..batch, 0..HEADS, 0..len, 0..HEAD_DIM], k),
+                Tensor::<4>::zeros([batch, HEADS, capacity, HEAD_DIM], &self.device)
+                    .slice_assign(prefix.clone(), k),
             );
-            cache
-                .values
-                .push(zeros.slice_assign([0..batch, 0..HEADS, 0..len, 0..HEAD_DIM], v));
+            cache.values.push(
+                Tensor::<4>::zeros([batch, HEADS, capacity, HEAD_DIM], &self.device)
+                    .slice_assign(prefix.clone(), v),
+            );
 
             let [ck, cv] = heads(&layer.cross_attn.wkv.forward(encoded.clone()));
             let cross = Self::cross(layer, h.clone(), ck.clone(), cv.clone());
@@ -571,10 +509,15 @@ impl Model {
                 .wq
                 .forward(layer.cross_attn_layer_norm.forward(h)),
         );
-        layer
-            .cross_attn
-            .wo
-            .forward(merge(attention(q, k, v, None, None, causal(false))))
+        layer.cross_attn.wo.forward(merge(attention(
+            q,
+            k,
+            v,
+            None,
+            None,
+            None,
+            AttentionModuleOptions::default(),
+        )))
     }
 
     /// The logits `[batch, vocab]` of `last`, each row's hidden state at one position.
@@ -585,17 +528,13 @@ impl Model {
             .reshape([batch, self.vocab_size])
     }
 
-    /// Feeds one more token per row, `tokens` of `batch`, returning the next logits.
+    /// Feeds one more token per row (`[batch, 1]` on device), returning the next logits.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "tensor additions are residual connections, and positions count a window's tokens"
     )]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "the cache holds keys, values and cross-attention for every decoder layer"
-    )]
-    pub(crate) fn step(&self, cache: &mut Cache, tokens: &[u32]) -> Tensor<2> {
-        let batch = tokens.len();
+    pub(crate) fn step(&self, cache: &mut Cache, tokens: Tensor<2, Int>) -> Tensor<2> {
+        let [batch, _] = tokens.dims();
         let pos = cache.len;
         if pos == cache.capacity {
             let grow = cache.capacity;
@@ -612,36 +551,44 @@ impl Model {
             cache.values = cache.values.drain(..).map(pad).collect();
             cache.capacity += grow;
         }
-        let mut h = self.embed(tokens, batch);
-        for (i, layer) in self.decoder_layers.iter().enumerate() {
-            let [q, k, v] = layer.self_attn.qkv(
-                layer.self_attn_layer_norm.forward(h.clone()),
-                &self.dec_rope,
-                pos,
-            );
-            let range = [0..batch, 0..HEADS, pos..pos + 1, 0..HEAD_DIM];
-            let keys = std::mem::replace(
-                &mut cache.keys[i],
-                Tensor::empty([1, 1, 1, 1], &self.device),
-            )
-            .slice_assign(range.clone(), k);
-            let values = std::mem::replace(
-                &mut cache.values[i],
-                Tensor::empty([1, 1, 1, 1], &self.device),
-            )
-            .slice_assign(range, v);
+        let attended = pos + 1;
+        let lengths = Tensor::<1, Int>::full(
+            [batch],
+            i64::try_from(attended).unwrap_or(i64::MAX),
+            &self.device,
+        );
+        let attn_cache = AttentionCache::new(lengths, attended);
+        let rope = self.dec_rope.slice(pos, 1);
+        let range = [0..batch, 0..HEADS, pos..pos + 1, 0..HEAD_DIM];
+        let mut h = self.decoder_embedder.forward(tokens);
+        let prev_keys = std::mem::take(&mut cache.keys);
+        let prev_values = std::mem::take(&mut cache.values);
+        let mut next_keys = Vec::with_capacity(prev_keys.len());
+        let mut next_values = Vec::with_capacity(prev_values.len());
+        for (((layer, keys), values), (ck, cv)) in self
+            .decoder_layers
+            .iter()
+            .zip(prev_keys)
+            .zip(prev_values)
+            .zip(&cache.cross)
+        {
+            let [q, k, v] = layer
+                .self_attn
+                .qkv(layer.self_attn_layer_norm.forward(h.clone()), &rope);
+            let keys = keys.slice_assign(range.clone(), k);
+            let values = values.slice_assign(range.clone(), v);
             let attn = attention(
                 q,
-                keys.clone().narrow(2, 0, pos + 1),
-                values.clone().narrow(2, 0, pos + 1),
+                keys.clone(),
+                values.clone(),
                 None,
                 None,
-                causal(false),
+                Some(attn_cache.clone()),
+                AttentionModuleOptions::default(),
             );
-            cache.keys[i] = keys;
-            cache.values[i] = values;
+            next_keys.push(keys);
+            next_values.push(values);
             h = h + layer.self_attn.wo.forward(merge(attn));
-            let (ck, cv) = &cache.cross[i];
             let cross = Self::cross(layer, h.clone(), ck.clone(), cv.clone());
             h = h + cross;
             let ff = layer.fc2.forward(gelu(
@@ -649,7 +596,9 @@ impl Model {
             ));
             h = h + ff;
         }
-        cache.len += 1;
+        cache.keys = next_keys;
+        cache.values = next_values;
+        cache.len = attended;
         self.logits(h)
     }
 }
@@ -675,9 +624,6 @@ fn power_spectrogram(samples: Tensor<2>, hann: Tensor<1>) -> Tensor<3> {
 
 #[cfg(test)]
 mod tests {
-    use burn::tensor::module::conv1d;
-    use burn::tensor::ops::ConvOptions;
-
     use super::*;
 
     #[expect(
@@ -730,46 +676,87 @@ mod tests {
         assert!((spec[0] - 4.0).abs() < 1e-4);
     }
 
-    /// `count` values from `-0.7` up in uneven steps, repeating.
-    fn values(count: u16, period: u16) -> Vec<f32> {
-        (0..count)
-            .map(|i| f32::from(i.wrapping_mul(37).checked_rem(period).unwrap()) / 7.0 - 0.7)
-            .collect()
+    #[test]
+    fn cached_attention_ignores_positions_past_length() {
+        let device = Device::flex();
+        let (batch, heads, capacity, attended, dim) = (2, 2, 8, 3, 4);
+        let values = |count: u16, period: u16| -> Vec<f32> {
+            (0..count)
+                .map(|i| f32::from(i.wrapping_mul(37).checked_rem(period).unwrap()) / 7.0 - 0.7)
+                .collect()
+        };
+        let q = Tensor::<4>::from_data(
+            TensorData::new(values(16, 11), [batch, heads, 1, dim]),
+            &device,
+        );
+        let k_used = Tensor::<4>::from_data(
+            TensorData::new(values(48, 13), [batch, heads, attended, dim]),
+            &device,
+        );
+        let v_used = Tensor::<4>::from_data(
+            TensorData::new(values(48, 17), [batch, heads, attended, dim]),
+            &device,
+        );
+        let poison = Tensor::<4>::full([batch, heads, capacity, dim], 1e6, &device);
+        let range = [0..batch, 0..heads, 0..attended, 0..dim];
+        let k_cache = poison.clone().slice_assign(range.clone(), k_used.clone());
+        let v_cache = poison.slice_assign(range, v_used.clone());
+
+        let lengths = Tensor::<1, Int>::full([batch], i64::try_from(attended).unwrap(), &device);
+        let got: Vec<f32> = attention(
+            q.clone(),
+            k_cache,
+            v_cache,
+            None,
+            None,
+            Some(AttentionCache::new(lengths, attended)),
+            AttentionModuleOptions::default(),
+        )
+        .into_data()
+        .try_into_vec()
+        .unwrap();
+        let want: Vec<f32> = attention(
+            q,
+            k_used,
+            v_used,
+            None,
+            None,
+            None,
+            AttentionModuleOptions::default(),
+        )
+        .into_data()
+        .try_into_vec()
+        .unwrap();
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-5, "{g} against {w}");
+        }
     }
 
     #[test]
-    fn a_width_three_convolution_matches_burns_at_either_stride() {
+    fn rope_rotates_each_half_pair_at_its_position() {
         let device = Device::flex();
-        let (batch, len, input, out) = (2, 9, 3, 4);
-        let x = Tensor::<3>::from_data(
-            TensorData::new(values(54, 11), [batch, len, input]),
+        let half = HEAD_DIM.div_euclid(2);
+        let rope = Rope::new(8, &device);
+        let x_vals: Vec<f32> = (0..HEAD_DIM).map(|i| position(i) * 0.1 - 3.0).collect();
+        let x = Tensor::<4>::from_data(
+            TensorData::new(x_vals.clone(), [1, 1, 1, HEAD_DIM]),
             &device,
         );
-        let weight = values(36, 13);
-        let bias = Tensor::<1>::from_data(TensorData::new(values(4, 5), [out]), &device);
-        for stride in [1, 2] {
-            let conv = Conv3 {
-                weight: Conv3::steps_first(&weight, out, input, &device),
-                bias: bias.clone(),
-                stride,
-            };
-            let got = conv.forward(x.clone()).into_data();
-            let want = conv1d(
-                x.clone().swap_dims(1, 2),
-                Tensor::from_data(TensorData::new(weight.clone(), [out, input, 3]), &device),
-                Some(bias.clone()),
-                ConvOptions::new([stride], [1], [1], 1),
-            )
-            .swap_dims(1, 2)
-            .into_data();
-            assert_eq!(got.shape(), want.shape());
-            let (got, want) = (
-                got.try_into_vec::<f32>().unwrap(),
-                want.try_into_vec::<f32>().unwrap(),
-            );
-            for (g, w) in got.iter().zip(&want) {
-                assert!((g - w).abs() < 1e-5, "stride {stride}: {g} against {w}");
-            }
+        let pos = 5;
+        let got: Vec<f32> = rope
+            .slice(pos, 1)
+            .apply(x)
+            .into_data()
+            .try_into_vec()
+            .unwrap();
+        for i in 0..half {
+            let angle = position(pos) / ROPE_THETA.powf(position(2 * i) / position(HEAD_DIM));
+            let (c, s) = (angle.cos(), angle.sin());
+            let want_first = x_vals[i] * c - x_vals[i + half] * s;
+            let want_second = x_vals[i + half] * c + x_vals[i] * s;
+            assert!((got[i] - want_first).abs() < 1e-5);
+            assert!((got[i + half] - want_second).abs() < 1e-5);
         }
     }
 }

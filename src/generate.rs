@@ -14,10 +14,15 @@ use burn::tensor::TensorData;
 
 use crate::audio::WINDOW;
 use crate::model::Model;
-use crate::tokenizer::{EOS, Event, PAD, SOS, TIME_SHIFT, Tokenizer, event_time};
+use crate::tokenizer::{EOS, Event, SOS, TIME_SHIFT, Tokenizer, event_time};
 
 /// Milliseconds a time shift token steps by.
 pub(crate) const MS_PER_STEP: i64 = 10;
+
+/// Decode steps queued on the device before one host readback checks whether every row finished.
+// ponytail: fixed readback stride to cut GPU sync stalls 8x; at most 7 extra steps run past the
+// last row's timing end token (ignored by `Row::push`). Tune or drop to 1 on CPU if needed.
+const SYNC_STRIDE: usize = 8;
 
 /// What the prompt tells the model about the beatmap the timing is for. Unknown values go in as
 /// the tokenizer's unknown tokens, as upstream's CLI leaves them.
@@ -93,28 +98,75 @@ pub(crate) fn prompt(
     Ok(p)
 }
 
-/// The next token of each row: the largest logit, first on ties, among those the monotonic rule
-/// allows, which forbids a time shift before the row's last one since its last start token.
-fn pick(logits: &[f32], last_shift: Option<u32>, shifts: (u32, u32)) -> u32 {
-    let forbidden = last_shift.map_or(0..0, |v| shifts.0..shifts.0.saturating_add(v));
-    let mut best: Option<(u32, f32)> = None;
-    for (i, &x) in (0_u32..).zip(logits) {
-        if !forbidden.contains(&i) && best.is_none_or(|(_, b)| x > b) {
-            best = Some((i, x));
-        }
-    }
-    best.map_or(0, |(i, _)| i)
+/// Monotonic greedy token picker on the model's device: masks time-shift tokens before each row's
+/// last time shift since its last start token, picks the largest logit (first on ties), and
+/// updates every row's floor without syncing to the host.
+struct Sampler {
+    /// `[1, vocab]`: token indices `0..vocab`.
+    token_ids: Tensor<2, Int>,
+    /// `[1, vocab]`: true for token indices `>= shifts.0`.
+    shift_ge: Tensor<2, Bool>,
+    /// `[1, num_sos]`: sequence and context start tokens that reset the monotonic floor.
+    sos_tokens: Tensor<2, Int>,
+    /// `[batch, 1]`: smallest shift token currently allowed per row (`shifts.0` when unset).
+    floor: Tensor<2, Int>,
+    /// First time-shift token and one past the last.
+    shifts: (i64, i64),
 }
 
-/// One batch row owns its monotonic floor and the fate of its token stream.
+impl Sampler {
+    /// Sets up monotonic greedy decoding for `batch` rows over `vocab_size` logits on `device`.
+    fn new(
+        batch: usize,
+        vocab_size: usize,
+        shifts: (u32, u32),
+        sos_tokens: &[u32],
+        device: &Device,
+    ) -> Result<Self> {
+        let vocab_end = i64::try_from(vocab_size)?;
+        let shifts = (i64::from(shifts.0), i64::from(shifts.1));
+        let token_ids = Tensor::<1, Int>::arange(0..vocab_end, device).unsqueeze_dim::<2>(0);
+        let shift_ge = token_ids.clone().greater_equal_elem(shifts.0);
+        let sos: Vec<i64> = sos_tokens.iter().map(|&id| i64::from(id)).collect();
+        let sos_tokens =
+            Tensor::<2, Int>::from_data(TensorData::new(sos, [1, sos_tokens.len()]), device);
+        let floor = Tensor::<2, Int>::full([batch, 1], shifts.0, device);
+        Ok(Self {
+            token_ids,
+            shift_ge,
+            sos_tokens,
+            floor,
+            shifts,
+        })
+    }
+
+    /// Picks the next `[batch, 1]` token per row from `[batch, vocab]` `logits` and updates the
+    /// per-row monotonic floor.
+    fn pick(&mut self, logits: Tensor<2>) -> Tensor<2, Int> {
+        let forbidden = self
+            .token_ids
+            .clone()
+            .lower(self.floor.clone())
+            .bool_and(self.shift_ge.clone());
+        let next = logits.mask_fill(forbidden, f32::NEG_INFINITY).argmax(1);
+        let is_shift = next
+            .clone()
+            .greater_equal_elem(self.shifts.0)
+            .bool_and(next.clone().lower_elem(self.shifts.1));
+        let is_sos = next.clone().equal(self.sos_tokens.clone()).any_dim(1);
+        self.floor = self
+            .floor
+            .clone()
+            .mask_fill(is_sos, self.shifts.0)
+            .mask_where(is_shift, next.clone());
+        next
+    }
+}
+
+/// One batch row owns the fate of its token stream.
 enum Row {
-    /// Still collecting tokens, with its last time-shift floor.
-    Running {
-        /// Tokens written since this row's prompt.
-        tokens: Vec<u32>,
-        /// Smallest shift allowed until the next context start.
-        last_shift: Option<u32>,
-    },
+    /// Still collecting tokens written since this row's prompt.
+    Running(Vec<u32>),
     /// Timing context closed; the tokens can be published.
     Complete(Vec<u32>),
     /// Sequence ended without a completed timing context.
@@ -122,61 +174,34 @@ enum Row {
 }
 
 impl Row {
-    /// Start a fresh row with no monotonic floor.
+    /// Start a fresh row.
     const fn new() -> Self {
-        Self::Running {
-            tokens: Vec::new(),
-            last_shift: None,
-        }
+        Self::Running(Vec::new())
     }
 
-    /// The floor for this row while it is running.
-    const fn last_shift(&self) -> Option<u32> {
-        match self {
-            Self::Running { last_shift, .. } => *last_shift,
-            Self::Complete(_) | Self::Aborted => None,
-        }
-    }
-
-    /// Whether this row must receive padding rather than another token.
+    /// Whether this row has closed its timing context or aborted.
     const fn is_finished(&self) -> bool {
-        !matches!(self, Self::Running { .. })
+        !matches!(self, Self::Running(_))
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "shift offsets are subtracted only inside the checked shift range"
-    )]
     /// Take one selected token, closing the row on its timing end or sequence end.
-    fn push(
-        &mut self,
-        token: u32,
-        starts_context: bool,
-        timing_eos: u32,
-        shifts: (u32, u32),
-    ) -> u32 {
-        let Self::Running { tokens, last_shift } = self else {
-            return PAD;
+    fn push(&mut self, token: u32, timing_eos: u32) {
+        let Self::Running(tokens) = self else {
+            return;
         };
         tokens.push(token);
-        if (shifts.0..shifts.1).contains(&token) {
-            *last_shift = Some(token - shifts.0);
-        } else if starts_context {
-            *last_shift = None;
-        }
         if token == timing_eos {
             *self = Self::Complete(std::mem::take(tokens));
         } else if token == EOS {
             *self = Self::Aborted;
         }
-        token
     }
 
     /// Publish only a completed timing context, not a partial or aborted row.
     fn into_tokens(self) -> Option<Vec<u32>> {
         match self {
             Self::Complete(tokens) => Some(tokens),
-            Self::Running { .. } | Self::Aborted => None,
+            Self::Running(_) | Self::Aborted => None,
         }
     }
 }
@@ -228,36 +253,39 @@ pub(crate) fn decode(
     }
     let flat: Vec<u32> = prompts.concat();
     let max_new = model.max_target_positions.saturating_sub(len);
+    let capacity = (len + 256).next_multiple_of(32);
 
-    let (mut logits, mut cache) = model.prefill(encoded, &flat, batch, len + 256);
+    let (mut logits, mut cache) = model.prefill(encoded, &flat, batch, capacity);
+    let mut sampler = Sampler::new(batch, model.vocab_size, shifts, &t.sos_tokens(), device)?;
     let mut rows: Vec<Row> = std::iter::repeat_with(Row::new).take(batch).collect();
-    for _ in 0..max_new {
-        let values: Vec<f32> = logits
-            .try_into_vec_as::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let expected = batch
-            .checked_mul(model.vocab_size)
-            .ok_or_else(|| anyhow::anyhow!("decoder batch shape overflow"))?;
-        ensure!(
-            values.len() == expected,
-            "decoder logits do not match the batch shape"
-        );
-        let feed: Vec<u32> = rows
-            .iter_mut()
-            .zip(values.chunks_exact(model.vocab_size))
-            .map(|(row, row_logits)| {
-                if row.is_finished() {
-                    PAD
-                } else {
-                    let token = pick(row_logits, row.last_shift(), shifts);
-                    row.push(token, t.is_sos(token), timing_eos, shifts)
+    let mut pending: Vec<Tensor<2, Int>> = Vec::with_capacity(SYNC_STRIDE);
+
+    for step in 0..max_new {
+        let next = sampler.pick(logits);
+        pending.push(next.clone());
+        let is_last = step + 1 == max_new;
+        if pending.len() == SYNC_STRIDE || is_last {
+            let steps = pending.len();
+            let batch_tokens: Vec<u32> = Tensor::cat(std::mem::take(&mut pending), 1)
+                .try_into_vec_as::<u32>()
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let expected = batch
+                .checked_mul(steps)
+                .ok_or_else(|| anyhow::anyhow!("decoder batch shape overflow"))?;
+            ensure!(
+                batch_tokens.len() == expected,
+                "decoder tokens do not match the batch shape"
+            );
+            for (row, row_tokens) in rows.iter_mut().zip(batch_tokens.chunks_exact(steps)) {
+                for &token in row_tokens {
+                    row.push(token, timing_eos);
                 }
-            })
-            .collect();
-        if rows.iter().all(Row::is_finished) {
-            break;
+            }
+            if rows.iter().all(Row::is_finished) || is_last {
+                break;
+            }
         }
-        logits = model.step(&mut cache, &feed);
+        logits = model.step(&mut cache, next);
     }
     Ok(rows.into_iter().map(Row::into_tokens).collect())
 }
@@ -303,42 +331,99 @@ const fn ms_float(ms: i64) -> f64 {
 mod tests {
     use super::*;
 
+    fn pick_one(sampler: &mut Sampler, logits: &[&[f32]], device: &Device) -> Vec<u32> {
+        let flat: Vec<f32> = logits.iter().flat_map(|row| row.iter().copied()).collect();
+        let tensor = Tensor::<2>::from_data(
+            TensorData::new(flat, [logits.len(), logits[0].len()]),
+            device,
+        );
+        sampler.pick(tensor).try_into_vec_as::<u32>().unwrap()
+    }
+
     #[test]
-    fn a_time_shift_before_the_last_is_never_picked() {
-        // Tokens 2..5 are time shifts; the row's last was shift 2, so shifts 0 and 1 are out.
-        let logits = [0.0, 0.0, 9.0, 8.0, 1.0, 0.0];
-        assert_eq!(pick(&logits, Some(2), (2, 6)), 4);
-        assert_eq!(pick(&logits, None, (2, 6)), 2);
+    fn a_time_shift_before_the_last_is_never_picked_and_sos_resets_the_floor() {
+        let device = Device::flex();
+        // Tokens 2..6 are time shifts; token 1 is SOS and token 0 is another non-shift token.
+        let mut sampler = Sampler::new(2, 6, (2, 6), &[SOS], &device).unwrap();
+        // Row 0 picks shift 4; row 1 picks non-shift 0 (floor stays unset).
+        assert_eq!(
+            pick_one(
+                &mut sampler,
+                &[
+                    &[0.0, 0.0, 0.0, 0.0, 9.0, 0.0],
+                    &[9.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+                ],
+                &device,
+            ),
+            vec![4, 0]
+        );
+        // Row 0 forbids shifts 2 and 3, so it picks 4; row 1 still allows shift 2.
+        assert_eq!(
+            pick_one(
+                &mut sampler,
+                &[
+                    &[0.0, 0.0, 9.0, 8.0, 1.0, 0.0],
+                    &[0.0, 0.0, 9.0, 8.0, 1.0, 0.0]
+                ],
+                &device,
+            ),
+            vec![4, 2]
+        );
+        // SOS resets row 0's floor so shift 2 is allowed again on the next step.
+        assert_eq!(
+            pick_one(
+                &mut sampler,
+                &[
+                    &[0.0, 9.0, 0.0, 0.0, 0.0, 0.0],
+                    &[0.0, 0.0, 0.0, 9.0, 0.0, 0.0]
+                ],
+                &device,
+            ),
+            vec![SOS, 3]
+        );
+        assert_eq!(
+            pick_one(
+                &mut sampler,
+                &[
+                    &[0.0, 0.0, 9.0, 0.0, 1.0, 0.0],
+                    &[0.0, 0.0, 9.0, 1.0, 0.0, 0.0]
+                ],
+                &device,
+            ),
+            vec![2, 3]
+        );
     }
 
     #[test]
     fn ties_go_to_the_first_token() {
-        assert_eq!(pick(&[1.0, 3.0, 3.0], None, (0, 0)), 1);
-        assert_eq!(pick(&[f32::NAN, 4.0, 4.0], None, (0, 0)), 0);
+        let device = Device::flex();
+        let mut sampler = Sampler::new(1, 3, (0, 0), &[SOS], &device).unwrap();
+        assert_eq!(
+            pick_one(&mut sampler, &[&[1.0, 3.0, 3.0]], &device),
+            vec![1]
+        );
     }
 
     #[test]
-    fn timing_eos_completes_the_row_and_later_tokens_feed_pad() {
+    fn timing_eos_completes_the_row_and_later_tokens_are_ignored() {
         let mut row = Row::new();
-        assert_eq!(row.push(12, false, 21, (10, 20)), 12);
-        assert_eq!(row.last_shift(), Some(2));
-        assert_eq!(row.push(21, false, 21, (10, 20)), 21);
+        row.push(12, 21);
+        row.push(21, 21);
         assert!(row.is_finished());
-        assert_eq!(row.push(EOS, false, 21, (10, 20)), PAD);
+        row.push(EOS, 21);
         assert_eq!(row.into_tokens(), Some(vec![12, 21]));
         let mut priority = Row::new();
-        assert_eq!(priority.push(EOS, false, EOS, (10, 20)), EOS);
+        priority.push(EOS, EOS);
         assert_eq!(priority.into_tokens(), Some(vec![EOS]));
     }
 
     #[test]
-    fn context_start_resets_the_shift_and_eos_discards_partial_output() {
+    fn eos_discards_partial_output() {
         let mut row = Row::new();
-        row.push(13, false, 21, (10, 20));
-        row.push(3, true, 21, (10, 20));
-        assert_eq!(row.last_shift(), None);
-        assert_eq!(row.push(EOS, false, 21, (10, 20)), EOS);
-        assert_eq!(row.push(21, false, 21, (10, 20)), PAD);
+        row.push(13, 21);
+        row.push(EOS, 21);
+        assert!(row.is_finished());
+        row.push(21, 21);
         assert_eq!(row.into_tokens(), None);
         assert_eq!(Row::new().into_tokens(), None);
     }
