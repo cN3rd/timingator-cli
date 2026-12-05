@@ -254,8 +254,14 @@ impl TimingBuilder {
                 false,
             );
         }
-        if timing.is_empty() {
-            timing.push(TimingPoint::new(us(time_float(markers[0].time)), 1000.0, 4));
+        // Beats may precede the first predicted BPM change; seed that initial section too so
+        // earlier beats are not fitted against a future redline.
+        let first_marker_offset = us(time_float(markers[0].time));
+        if timing
+            .first()
+            .is_none_or(|tp| tp.offset_us > first_marker_offset)
+        {
+            timing.insert(0, TimingPoint::new(first_marker_offset, 1000.0, 4));
         }
 
         // Redlines to keep the measure count right.
@@ -479,6 +485,23 @@ mod tests {
             vec![
                 TimingPoint::new(1_000_000, 500.0, 4),
                 TimingPoint::new(9_000_000, 400.0, 4)
+            ]
+        );
+    }
+
+    #[test]
+    fn beats_before_the_first_explicit_timing_point_still_seed_the_initial_section() {
+        let mut beats: Vec<(i32, &str)> = (0..8)
+            .map(|i| (1000 + i * 500, if i % 4 == 0 { "measure" } else { "beat" }))
+            .collect();
+        beats.push((5000, "timing_point"));
+        beats.extend((1..8).map(|i| (5000 + i * 400, if i % 4 == 0 { "measure" } else { "beat" })));
+        let timing = TimingBuilder { leniency: 20.0 }.generate_timing(&grid(&beats));
+        assert_eq!(
+            timing,
+            vec![
+                TimingPoint::new(1_000_000, 500.0, 4),
+                TimingPoint::new(5_000_000, 400.0, 4),
             ]
         );
     }

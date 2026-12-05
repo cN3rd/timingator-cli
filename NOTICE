@@ -1,7 +1,7 @@
 timingator is a trimmed, standalone copy of the timing part of Mapperatorinator.
 
 Mapperatorinator
-  https://github.com/OliBomby/Mapperatorinator, commit 0e2b0e387aab4b35c64b0b11b12d47578dea7587
+  https://github.com/OliBomby/Mapperatorinator, commit d31a634710945d74eb8efb72d54c0ea85a6d60c2
   Copyright (c) 2024 OliBomby, MIT License (the LICENSE file in this repository).
   Every file under src/timingator/ except timing_point.py, api.py's TimingModel, cli.py and the
   package __init__/__main__ modules is copied or adapted from it; each says at its top which
