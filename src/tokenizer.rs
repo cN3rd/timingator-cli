@@ -309,7 +309,7 @@ impl Tokenizer {
     pub(crate) fn encode_global_sv(&self, global_sv: f64) -> Result<u32> {
         self.encode(
             "global_sv",
-            truncated(round_half_even(global_sv.clamp(0.4, 3.6) * 100.0)),
+            truncated((global_sv.clamp(0.4, 3.6) * 100.0).round_ties_even()),
         )
     }
 
@@ -329,7 +329,7 @@ fn ratio_to_value(ratio: f64, resolution: i32) -> i32 {
     } else if ratio >= 1.0 {
         resolution.saturating_add(1)
     } else {
-        truncated(round_half_even(ratio * f64::from(resolution))).clamp(0, resolution)
+        truncated((ratio * f64::from(resolution)).round_ties_even()).clamp(0, resolution)
     }
 }
 
@@ -341,20 +341,6 @@ fn ratio_to_value(ratio: f64, resolution: i32) -> i32 {
 /// `value` truncated toward zero to a token's value.
 const fn truncated(value: f64) -> i32 {
     value as i32
-}
-
-/// Python's `round`, which rounds halves to even.
-#[expect(
-    clippy::float_cmp,
-    reason = "Python rounds to even only an exact half, which a binary float holds exactly"
-)]
-pub(crate) fn round_half_even(x: f64) -> f64 {
-    let r = x.round();
-    if (x - x.trunc()).abs() == 0.5 {
-        2.0 * (x / 2.0).round()
-    } else {
-        r
-    }
 }
 
 #[cfg(test)]
@@ -402,13 +388,5 @@ mod tests {
             t.encode_song_position(100.0, 100.0).unwrap(),
             t.encode("song_position", 101).unwrap()
         );
-    }
-
-    #[test]
-    fn rounding_matches_python() {
-        assert_eq!(round_half_even(2.5), 2.0);
-        assert_eq!(round_half_even(3.5), 4.0);
-        assert_eq!(round_half_even(-2.5), -2.0);
-        assert_eq!(round_half_even(2.4), 2.0);
     }
 }

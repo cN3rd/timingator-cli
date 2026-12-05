@@ -12,7 +12,7 @@ use anyhow::{Result, bail, ensure};
 use burn::prelude::*;
 use burn::tensor::TensorData;
 
-use crate::mel::{self, BINS, MEL_FRAMES};
+use crate::audio::WINDOW;
 use crate::model::Model;
 use crate::tokenizer::{EOS, Event, PAD, SOS, TIME_SHIFT, Tokenizer, event_time};
 
@@ -208,13 +208,13 @@ pub(crate) fn decode(
 
     let mut encoded = Vec::new();
     for chunk in windows.chunks(encoder_batch.max(1)) {
-        let samples: Vec<&[f32]> = chunk.iter().map(|w| w.samples).collect();
-        let power = mel::power_spectrograms(&samples, &model.hann);
-        let power = Tensor::<3>::from_data(
-            TensorData::new(power, [chunk.len(), MEL_FRAMES, BINS]),
-            device,
-        );
-        encoded.push(model.encode(power));
+        let samples: Vec<f32> = chunk
+            .iter()
+            .flat_map(|w| w.samples.iter().copied())
+            .collect();
+        let samples =
+            Tensor::<2>::from_data(TensorData::new(samples, [chunk.len(), WINDOW]), device);
+        encoded.push(model.encode(samples));
     }
     let encoded = Tensor::cat(encoded, 0);
 

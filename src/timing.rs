@@ -7,7 +7,7 @@
 //! are whole microseconds, as the `timedelta`s upstream keeps them in.
 
 use crate::super_timing::BeatKind;
-use crate::tokenizer::{Event, TIME_SHIFT, round_half_even};
+use crate::tokenizer::{Event, TIME_SHIFT};
 
 /// An uninherited osu! timing point: where a tempo and a meter start.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -32,13 +32,13 @@ impl TimingPoint {
 
     /// Milliseconds, as `round(tp.offset.total_seconds() * 1000)`.
     fn offset_ms(&self) -> i64 {
-        whole(round_half_even(time_float(self.offset_us) / 1e6 * 1000.0))
+        whole((time_float(self.offset_us) / 1e6 * 1000.0).round_ties_even())
     }
 }
 
 /// `timedelta(milliseconds=ms)` in microseconds.
 fn us(ms: f64) -> i64 {
-    whole(round_half_even(ms * 1000.0))
+    whole((ms * 1000.0).round_ties_even())
 }
 
 #[expect(
@@ -161,7 +161,7 @@ impl TimingBuilder {
 
     /// The beat lengths of whole, half, tenth, hundredth and thousandth BPMs near `bpm`.
     fn candidates(bpm: f64) -> [f64; 5] {
-        [1.0, 2.0, 10.0, 100.0, 1000.0].map(|d| 60_000.0 / (round_half_even(bpm * d) / d))
+        [1.0, 2.0, 10.0, 100.0, 1000.0].map(|d| 60_000.0 / ((bpm * d).round_ties_even() / d))
     }
 
     /// `mpb` rounded to the roundest BPM that keeps `markers` on the grid from `redline_offset`.
@@ -319,7 +319,7 @@ impl TimingBuilder {
                 }
                 // A redline after a redline: give the earlier a BPM from the beats between them.
                 let beats = time_float(time - redline_offset) / last_mpb;
-                let rounded = [round_half_even(beats), 1.0, 0.5, 0.25, 0.125, 0.0625];
+                let rounded = [beats.round_ties_even(), 1.0, 0.5, 0.25, 0.125, 0.0625];
                 let pick = rounded.iter().copied().fold(rounded[0], |best, x| {
                     if (x - beats).abs() < (best - beats).abs() {
                         x

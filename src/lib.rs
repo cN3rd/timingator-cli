@@ -13,7 +13,6 @@
 mod audio;
 mod generate;
 mod gguf;
-mod mel;
 mod model;
 mod signal;
 mod super_timing;
