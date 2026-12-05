@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust ${{ matrix.task }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [fmt-check, clippy, test]
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - if: matrix.task == 'test'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.task }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - run: just ${{ matrix.task }}
+
+  compatibility:
+    name: Check ${{ matrix.platform }} / Rust ${{ matrix.toolchain }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+            toolchain: 1.95.0
+          - platform: windows
+            runner: windows-latest
+            toolchain: stable
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - if: matrix.platform == 'linux'
+        uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compatibility-${{ matrix.platform }}-${{ matrix.toolchain }}
+      - run: cargo check --locked --all-targets
+
+  package:
+    name: Package ${{ matrix.os }}
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-latest
+          - os: windows
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dist-${{ matrix.os }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - if: matrix.os == 'linux'
+        uses: rui314/setup-mold@v1
+      - if: matrix.os == 'windows'
+        run: |
+          echo 'C:\Program Files\Git\bin' >> "$GITHUB_PATH"
+          echo 'C:\Program Files\Git\usr\bin' >> "$GITHUB_PATH"
+      - run: just dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mapperatorinator-${{ matrix.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
