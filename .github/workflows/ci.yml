@@ -110,7 +110,7 @@ jobs:
       - run: just dist
       - uses: actions/upload-artifact@v7
         with:
-          name: mapperatorinator-${{ matrix.os }}
+          name: timingator-cli-${{ matrix.os }}
           path: |
             dist/*.tar.gz
             dist/*.zip

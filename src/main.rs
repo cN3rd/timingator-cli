@@ -1,19 +1,19 @@
 //! Standalone Mapperatorinator super timing CLI.
 //!
 //! Usage:
-//! - `mapperatorinator --version`
-//! - `mapperatorinator --weights <model.gguf> --audio <wav-or-dash> [--device gpu|cpu] [--progress]`
+//! - `timingator-cli --version`
+//! - `timingator-cli --weights <model.gguf> --audio <wav-or-dash> [--device gpu|cpu] [--progress]`
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use mapperatorinator_burn::{Device, Mono, Timer, TimingPoint, graphics_card, read_wav};
 use serde::Serialize;
+use timingator_cli::{Device, Mono, Timer, TimingPoint, graphics_card, read_wav};
 
 /// Usage summary printed for `--help` and argument errors.
-const USAGE: &str = "usage: mapperatorinator --weights <model.gguf> --audio <wav-or-dash> [--device gpu|cpu] [--progress]";
+const USAGE: &str = "usage: timingator-cli --weights <model.gguf> --audio <wav-or-dash> [--device gpu|cpu] [--progress]";
 
 /// Exit status returned when `--device gpu` is requested and no hardware GPU is available.
 const NO_GPU_EXIT: u8 = 2;
@@ -204,7 +204,7 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let result = match parse_args(std::env::args_os().skip(1)) {
-        Ok(Command::Version) => writeln!(stdout, "mapperatorinator {}", env!("CARGO_PKG_VERSION"))
+        Ok(Command::Version) => writeln!(stdout, "timingator-cli {}", env!("CARGO_PKG_VERSION"))
             .map(|()| RunOutcome::Done)
             .map_err(|why| why.to_string()),
         Ok(Command::Help) => writeln!(stdout, "{USAGE}")

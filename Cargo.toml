@@ -1,12 +1,12 @@
 [package]
-name = "mapperatorinator-burn"
+name = "timingator-cli"
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
 
 [[bin]]
-name = "mapperatorinator"
+name = "timingator-cli"
 path = "src/main.rs"
 
 [dependencies]

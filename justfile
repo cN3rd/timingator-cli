@@ -50,11 +50,11 @@ dist:
     cargo build --locked --profile dist --config "$remap"
 
     id="$(cargo pkgid)"
-    name="mapperatorinator-${id##*[#@]}-{{ os() }}-{{ arch() }}"
+    name="timingator-cli-${id##*[#@]}-{{ os() }}-{{ arch() }}"
     folder="dist/$name"
     rm -rf "$folder"
     mkdir -p "$folder/licenses"
-    cp "target/dist/mapperatorinator$exe" "$folder/mapperatorinator$exe"
+    cp "target/dist/timingator-cli$exe" "$folder/timingator-cli$exe"
 
     {
         echo "commit $(git rev-parse HEAD)"

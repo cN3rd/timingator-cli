@@ -1,17 +1,17 @@
-# mapperatorinator-burn
+# timingator-cli
 
 Song timing from audio using [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator)'s
 super timing generator (V32 model) ported to Rust and [burn](https://burn.dev), running on the
-graphics card through wgpu or on the CPU through flex, packaged as a standalone `mapperatorinator`
+graphics card through wgpu or on the CPU through flex, packaged as a standalone `timingator-cli`
 CLI executable and Rust library.
 
 ## CLI usage
 
 ```bash
-mapperatorinator --version
-mapperatorinator --weights timingator-v32-f16.gguf --audio song.wav --device gpu
+timingator-cli --version
+timingator-cli --weights timingator-v32-f16.gguf --audio song.wav --device gpu
 ffmpeg -i song.ogg -ac 1 -ar 16000 -f wav - | \
-  mapperatorinator --weights timingator-v32-f16.gguf --audio - --device gpu --progress
+  timingator-cli --weights timingator-v32-f16.gguf --audio - --device gpu --progress
 ```
 
 - `--weights <path>`: path to the pruned V32 GGUF weights file.
