@@ -12,11 +12,17 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 audioadapter-buffers = "5"
-burn = { version = "0.23.0-pre.3", default-features = false, features = ["std", "flex", "simd", "rayon", "signal", "wgpu", "vulkan", "cubecl", "fusion", "autotune", "persistence"] }
+burn = { version = "0.23.0-pre.3", default-features = false, features = ["std", "flex", "simd", "rayon", "signal", "wgpu", "cubecl", "fusion", "autotune", "persistence"] }
 half = "2.7"
 rubato = "5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+burn = { version = "0.23.0-pre.3", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+burn = { version = "0.23.0-pre.3", default-features = false, features = ["wgpu-msl"] }
 
 [lints.rust]
 unsafe_code = "forbid"

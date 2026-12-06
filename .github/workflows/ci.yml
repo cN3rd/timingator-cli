@@ -59,6 +59,9 @@ jobs:
           - platform: windows
             runner: windows-latest
             toolchain: stable
+          - platform: macos
+            runner: macos-latest
+            toolchain: stable
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -87,6 +90,8 @@ jobs:
             runner: ubuntu-latest
           - os: windows
             runner: windows-latest
+          - os: macos
+            runner: macos-latest
     defaults:
       run:
         shell: bash
@@ -103,6 +108,8 @@ jobs:
           tool: just
       - if: matrix.os == 'linux'
         uses: rui314/setup-mold@v1
+      - if: matrix.os == 'macos'
+        run: brew install gnu-tar
       - if: matrix.os == 'windows'
         run: |
           echo 'C:\Program Files\Git\bin' >> "$GITHUB_PATH"

@@ -70,7 +70,7 @@ dist:
         echo "| Crate | Version | Licence |"
         echo "|---|---|---|"
         cargo tree --locked -q -e normal --target "$target" --prefix none --format '| {p} | {l} |' \
-            | sed -E '/ \((\/|[A-Za-z]:)/d; s/ \((\*|proc-macro)\)//g; s/^\| (\S+) v(\S+) /| \1 | \2 /; s/\|  \|$/| see the crate |/' \
+            | sed -E '/ \((\/|[A-Za-z]:)/d; s/ \((\*|proc-macro)\)//g; s/^\| ([^[:space:]]+) v([^[:space:]]+) /| \1 | \2 /; s/\|  \|$/| see the crate |/' \
             | LC_ALL=C sort -u
     } > "$folder/licenses/THIRD-PARTY.md"
 
@@ -79,8 +79,16 @@ dist:
         rm -f "$name.zip"
         7z a -tzip -mx=9 -mtm=off -mtc=off -mta=off -mcu=on "$name.zip" "$name" >/dev/null
     else
-        tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
-            --mode=a=rX,u+w --format=gnu -c "$name" | gzip -9n > "$name.tar.gz"
+        tar_bin=tar
+        if command -v gtar >/dev/null; then
+            tar_bin=gtar
+        fi
+        if "$tar_bin" --version 2>/dev/null | grep -q 'GNU tar'; then
+            "$tar_bin" --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+                --mode=a=rX,u+w --format=gnu -c "$name" | gzip -9n > "$name.tar.gz"
+        else
+            COPYFILE_DISABLE=1 "$tar_bin" -cf - "$name" | gzip -9n > "$name.tar.gz"
+        fi
     fi
     cd ..
     echo "dist/$name.$archive"
