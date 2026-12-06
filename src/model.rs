@@ -46,7 +46,7 @@ pub(crate) const ROPE_THETA: f32 = 10000.0;
 /// `nn.RMSNorm(eps=None)` in float32 uses the type's machine epsilon.
 const RMS_EPS: f32 = f32::EPSILON;
 
-/// Where the weights come from: the model's GGUF file.
+/// GGUF tensor loader.
 struct Store<'a>(Gguf<'a>);
 
 impl Store<'_> {
@@ -270,57 +270,56 @@ struct DecoderLayer {
     fc2: Linear,
 }
 
-/// Mapperatorinator V32 on a device, ready to encode windows and decode their events.
+/// Loaded Mapperatorinator V32 model.
 pub(crate) struct Model {
-    /// Where every tensor is.
+    /// Device holding the model tensors.
     device: Device,
-    /// The mel filterbank, `[BINS, N_MELS]`.
+    /// Mel filterbank, `[BINS, N_MELS]`.
     mel_fb: Tensor<2>,
-    /// The Hann window each FFT is taken through.
+    /// Hann window for STFT frames.
     hann: Tensor<1>,
-    /// The first convolution, from mel bands to `D_MODEL` channels.
+    /// Input convolution from mel bands to `D_MODEL` channels.
     conv1: Conv1d,
-    /// The second convolution, which halves the steps.
+    /// Stride-2 convolution halving time steps.
     conv2: Conv1d,
-    /// The encoder's layers.
+    /// Encoder transformer layers.
     encoder_layers: Vec<EncoderLayer>,
-    /// The norm after the encoder's layers.
+    /// Final encoder `RMSNorm`.
     encoder_norm: RmsNorm,
-    /// The token embeddings, `[vocab, D_MODEL]`.
+    /// Token embedding table, `[vocab, D_MODEL]`.
     decoder_embedder: Embedding,
-    /// The decoder's layers.
+    /// Decoder transformer layers.
     decoder_layers: Vec<DecoderLayer>,
-    /// The norm after the decoder's layers.
+    /// Final decoder `RMSNorm`.
     decoder_norm: RmsNorm,
-    /// The projection from hidden states to logits.
+    /// Output projection from hidden states to logits.
     proj_out: Linear,
-    /// The encoder's rotary embedding, over a window's positions.
+    /// Encoder rotary embeddings.
     enc_rope: Rope,
-    /// The decoder's rotary embedding, over its target positions.
+    /// Decoder rotary embeddings.
     dec_rope: Rope,
-    /// Tokens in the vocabulary.
+    /// Vocabulary size.
     pub(crate) vocab_size: usize,
-    /// Positions the decoder has, prompt and output together.
+    /// Maximum decoder sequence length (prompt plus generated tokens).
     pub(crate) max_target_positions: usize,
 }
 
-/// The decoder's state for a batch of windows: each layer's cross-attention keys and values
-/// over the encoder output, and its self-attention keys and values so far.
+/// Decoder KV cache for one batch of windows.
 pub(crate) struct Cache {
-    /// Each layer's cross-attention keys and values.
+    /// Precomputed cross-attention `(k, v)` per layer.
     cross: Vec<(Tensor<4>, Tensor<4>)>,
-    /// Each layer's self-attention keys, room for `capacity` positions.
+    /// Self-attention key buffers per layer, allocated to `capacity`.
     keys: Vec<Tensor<4>>,
-    /// Each layer's self-attention values, room for `capacity` positions.
+    /// Self-attention value buffers per layer, allocated to `capacity`.
     values: Vec<Tensor<4>>,
-    /// Positions decoded so far.
+    /// Number of decoded positions stored so far.
     pub(crate) len: usize,
-    /// Positions the keys and values have room for.
+    /// Allocated sequence capacity for `keys` and `values`.
     capacity: usize,
 }
 
 impl Model {
-    /// The model in `bytes`, a GGUF file of its weights, which may be quantized.
+    /// Load V32 weights from GGUF `bytes` onto `device`.
     pub(crate) fn load(bytes: &[u8], device: &Device) -> Result<Self> {
         let store = Store(Gguf::parse(bytes)?);
         let enc = "transformer.model.encoder";
@@ -393,7 +392,7 @@ impl Model {
         })
     }
 
-    /// Where the model's tensors are.
+    /// Device holding this model's tensors.
     pub(crate) const fn device(&self) -> &Device {
         &self.device
     }
@@ -636,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sine_on_a_bin_puts_its_power_there() {
+    fn sine_bin_power() {
         let device = Device::flex();
         let hann: Vec<f32> = (0..N_FFT)
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * position(i) / position(N_FFT)).cos())
@@ -662,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn reflection_mirrors_about_the_edge_sample() {
+    fn stft_reflect_padding() {
         let device = Device::flex();
         let mut x = vec![0.0_f32; crate::audio::WINDOW];
         x[1] = 1.0;
@@ -677,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_attention_ignores_positions_past_length() {
+    fn cached_attention_matches_unpadded() {
         let device = Device::flex();
         let (batch, heads, capacity, attended, dim) = (2, 2, 8, 3, 4);
         let values = |count: u16, period: u16| -> Vec<f32> {
@@ -734,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn rope_rotates_each_half_pair_at_its_position() {
+    fn rope_rotates_half_pairs() {
         let device = Device::flex();
         let half = HEAD_DIM.div_euclid(2);
         let rope = Rope::new(8, &device);

@@ -1,28 +1,26 @@
-//! Audio in, as the model hears it: mono samples at 16 kHz scaled to a peak of 1, cut into
-//! windows the length of the model's context. The caller decodes, resamples and scales the
-//! samples, as upstream's `load_audio_file` and `normalize_audio_samples` do.
+//! Audio windowing: splits peak-normalized 16 kHz mono samples into non-overlapping context
+//! windows matching upstream `Preprocessor.segment` (parallel path).
 //!
-//! Ported from OliBomby/Mapperatorinator (MIT), `osuT5/osuT5/inference/preprocessor.py`
-//! (`Preprocessor.segment` on its parallel path, whose windows do not overlap).
+//! Ported from OliBomby/Mapperatorinator (MIT), `osuT5/osuT5/inference/preprocessor.py`.
 
-/// Samples a second of the audio the model hears.
+/// Model input sample rate in Hz.
 pub const SAMPLE_RATE: usize = 16000;
-/// Samples from one mel frame to the next.
+/// Samples per mel frame hop.
 pub(crate) const HOP: usize = 128;
-/// Mel frames a window holds, less the one `center=True` adds: `src_seq_len - 1`.
+/// Mel frames per window before `center=True` padding (`src_seq_len - 1`).
 pub(crate) const FRAMES: usize = 2047;
-/// Samples in a window: 262016, or 16376 ms.
+/// Samples per window (`262_016`, or `16_376 ms`).
 pub(crate) const WINDOW: usize = FRAMES * HOP;
-/// Milliseconds a window lasts.
+/// Window duration in milliseconds.
 pub(crate) const WINDOW_MS: f64 = count_float(WINDOW * 1000) / count_float(SAMPLE_RATE);
 
-/// Windows of a song for one pass of super timing.
+/// Windowed audio for one super timing pass.
 pub(crate) struct Segments {
-    /// Each window's samples, `WINDOW` long.
+    /// Window buffers, each of length `WINDOW`.
     pub(crate) windows: Vec<Vec<f32>>,
-    /// Each window's start in milliseconds, counted from the start of the padded audio.
+    /// Window start times in milliseconds from the start of the padded audio.
     pub(crate) frame_times: Vec<i64>,
-    /// The length of the audio before padding, in milliseconds.
+    /// Unpadded audio duration in milliseconds.
     pub(crate) song_length: f64,
 }
 
@@ -88,7 +86,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_are_back_to_back_and_the_last_is_padded() {
+    fn segment_chunks_and_pads_tail() {
         let samples = vec![1.0_f32; WINDOW + 10];
         let s = segment(&samples, 5);
         assert_eq!(s.windows.len(), 2);
@@ -100,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_song_is_one_padded_window() {
+    fn short_audio_single_window() {
         let s = segment(&[1.0; 10], 0);
         assert_eq!(s.windows.len(), 1);
         assert_eq!(s.windows[0].len(), WINDOW);

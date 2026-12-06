@@ -14,19 +14,19 @@ use anyhow::{Result, bail};
 use crate::signal::{find_peaks, gaussian_filter1d};
 use crate::tokenizer::{BEAT, Event, MEASURE, TIME_SHIFT, TIMING_POINT, TYPE_EVENTS, event_time};
 
-/// What a beat of the grid is.
+/// Beat grid marker kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BeatKind {
-    /// A beat inside a bar.
+    /// Regular beat inside a bar.
     Beat,
-    /// A beat that starts a bar.
+    /// Downbeat starting a bar.
     Measure,
-    /// A beat that starts a tempo or a meter.
+    /// Beat starting a tempo or meter change.
     TimingPoint,
 }
 
 impl BeatKind {
-    /// The kind of beat an event of type `kind` is, if it is one.
+    /// Parse a `BeatKind` from an event type name.
     pub(crate) fn of(kind: &str) -> Option<Self> {
         match kind {
             BEAT => Some(Self::Beat),
@@ -36,7 +36,7 @@ impl BeatKind {
         }
     }
 
-    /// The event type of this kind of beat.
+    /// Event type name for this beat kind.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Beat => BEAT,
@@ -482,7 +482,7 @@ pub(crate) fn fuse(
     clippy::cast_possible_wrap,
     reason = "a song's milliseconds, peaks and beats number far below i64::MAX"
 )]
-/// A count or a position as a signed one.
+/// Cast `usize` count or index to `i64`.
 const fn signed(value: usize) -> i64 {
     value as i64
 }
@@ -493,7 +493,7 @@ const fn signed(value: usize) -> i64 {
     clippy::cast_sign_loss,
     reason = "every time and index is checked or clamped to be non-negative before it is cast"
 )]
-/// A non-negative time or index as an index.
+/// Cast non-negative `i64` to `usize`.
 const fn unsigned(value: i64) -> usize {
     value as usize
 }
@@ -503,7 +503,7 @@ const fn unsigned(value: i64) -> usize {
     clippy::cast_precision_loss,
     reason = "a song's milliseconds, its passes and the bins are far below 2^52, where f64 is exact"
 )]
-/// A count or a position as a float.
+/// Cast `usize` count to `f64`.
 const fn count_float(count: usize) -> f64 {
     count as f64
 }
@@ -513,7 +513,7 @@ const fn count_float(count: usize) -> f64 {
     clippy::cast_precision_loss,
     reason = "beat lengths and bar sizes are small whole numbers"
 )]
-/// A whole number as a float.
+/// Cast `i64` integer to `f64`.
 const fn whole_float(value: i64) -> f64 {
     value as f64
 }
@@ -523,7 +523,7 @@ const fn whole_float(value: i64) -> f64 {
     clippy::cast_possible_truncation,
     reason = "beat times and bar sizes are far inside i64, and int() truncates toward zero too"
 )]
-/// `value` truncated toward zero, as Python's `int` does.
+/// Truncate `value` toward zero to `i64`, matching Python `int`.
 const fn truncated(value: f64) -> i64 {
     value as i64
 }
@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn grouping_keeps_beat_kinds_and_resets_time_after_other_events() {
+    fn groups_beats_and_resets_after_other_events() {
         let events = [
             Event::new(TIME_SHIFT, 100),
             Event::new(BEAT, 0),
@@ -582,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn a_steady_120_bpm_in_four_comes_back_as_its_grid() {
+    fn steady_120_bpm_grid() {
         let beats: Vec<(i64, &str)> = (0..40)
             .map(|i| (1000 + i * 500, if i % 4 == 0 { MEASURE } else { BEAT }))
             .collect();
@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn no_beats_is_an_error_not_a_panic() {
+    fn empty_passes_return_error() {
         fuse(1000, &[(0, Vec::new())], 0.1).unwrap_err();
     }
 }

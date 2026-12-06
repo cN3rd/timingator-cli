@@ -172,7 +172,7 @@ fn parse_fmt(reader: &mut impl Read, size: u32) -> Result<Format> {
         .context("WAV sample rate is zero")?;
     let bits = u16::from_le_bytes([base[14], base[15]]);
     let extra = size.saturating_sub(16);
-    if tag == 0xFFFE {
+    let remaining = if tag == 0xFFFE {
         if extra < 24 {
             bail!("WAV extensible fmt chunk is too short");
         }
@@ -181,14 +181,13 @@ fn parse_fmt(reader: &mut impl Read, size: u32) -> Result<Format> {
             .read_exact(&mut ext)
             .context("reading WAV extensible fmt chunk")?;
         tag = u16::from_le_bytes([ext[8], ext[9]]);
-        let rest = u64::from(extra.saturating_sub(24)).saturating_add(u64::from(size & 1));
-        io::copy(&mut reader.by_ref().take(rest), &mut io::sink())
-            .context("skipping WAV fmt extension")?;
+        extra.saturating_sub(24)
     } else {
-        let rest = u64::from(extra).saturating_add(u64::from(size & 1));
-        io::copy(&mut reader.by_ref().take(rest), &mut io::sink())
-            .context("skipping WAV fmt extension")?;
-    }
+        extra
+    };
+    let rest = u64::from(remaining).saturating_add(u64::from(size & 1));
+    io::copy(&mut reader.by_ref().take(rest), &mut io::sink())
+        .context("skipping WAV fmt extension")?;
     if channels == 0 {
         bail!("WAV channel count is zero");
     }

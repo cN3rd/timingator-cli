@@ -280,7 +280,7 @@ fn widths(
     clippy::cast_possible_wrap,
     reason = "signal lengths and positions are far below isize::MAX"
 )]
-/// A signal position as a signed one, for searches that may step off its start.
+/// Cast `usize` index to `isize` for signed boundary searches.
 const fn signed(position: usize) -> isize {
     position as isize
 }
@@ -290,7 +290,7 @@ const fn signed(position: usize) -> isize {
     clippy::cast_sign_loss,
     reason = "positions are checked or reflected into the signal before they index it"
 )]
-/// A signed signal position, inside the signal, as an index.
+/// Cast non-negative `isize` index to `usize`.
 const fn unsigned(position: isize) -> usize {
     position as usize
 }
@@ -300,7 +300,7 @@ const fn unsigned(position: isize) -> usize {
     clippy::cast_possible_truncation,
     reason = "kernel radii and peak windows are small, and scipy truncates them toward zero too"
 )]
-/// `value` truncated toward zero, as scipy's `int` and `np.intp` do.
+/// Truncate `value` toward zero to `isize`, matching Python `int` / `np.intp`.
 const fn truncated(value: f64) -> isize {
     value as isize
 }
@@ -311,7 +311,7 @@ const fn truncated(value: f64) -> isize {
     clippy::cast_sign_loss,
     reason = "a peak distance is a small whole number of samples once ceiled"
 )]
-/// A whole, non-negative `value` as a count.
+/// Cast non-negative integer `value` to `usize`.
 const fn whole(value: f64) -> usize {
     value as usize
 }
@@ -321,7 +321,7 @@ const fn whole(value: f64) -> usize {
     clippy::cast_precision_loss,
     reason = "squared kernel offsets are far below 2^52, where f64 is exact"
 )]
-/// A kernel offset as a float.
+/// Cast kernel offset to `f64`.
 const fn offset_float(offset: isize) -> f64 {
     offset as f64
 }
@@ -331,7 +331,7 @@ const fn offset_float(offset: isize) -> f64 {
     clippy::cast_precision_loss,
     reason = "signal positions are far below 2^52, where f64 is exact"
 )]
-/// A signal position as a float.
+/// Cast signal index to `f64`.
 const fn index_float(index: usize) -> f64 {
     index as f64
 }
@@ -342,7 +342,7 @@ mod tests {
 
     /// Values from scipy 1.18.1: `gaussian_filter1d([0,0,0,1,0,0,0,0], 1)`.
     #[test]
-    fn the_filter_matches_scipy() {
+    fn gaussian_filter_matches_scipy() {
         let got = gaussian_filter1d(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 1.0);
         let want = [
             0.004_565_692_244_646_007,
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_input_reflects_more_than_once() {
+    fn short_input_multi_reflect() {
         let got = gaussian_filter1d(&[1.0, 1.0], 3.0);
         assert!(got.iter().all(|v| (v - 1.0).abs() < 1e-12));
     }
@@ -389,7 +389,7 @@ mod tests {
     /// Synthetic beat histograms through super timing's smoothing and peak picking, against
     /// scipy's results in `fixtures/signal.json`.
     #[test]
-    fn super_timings_smoothing_and_peaks_match_scipy() {
+    fn histogram_smoothing_and_peaks_match_scipy() {
         let cases: Vec<Case> =
             serde_json::from_str(include_str!("../fixtures/signal.json")).unwrap();
         for case in cases {

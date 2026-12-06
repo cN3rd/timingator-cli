@@ -26,7 +26,7 @@ pub(crate) enum Value {
 }
 
 impl Value {
-    /// The string this is, if it is one.
+    /// Return the string slice if this value is `Value::Str`.
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s),
@@ -34,7 +34,7 @@ impl Value {
         }
     }
 
-    /// The integer this is, if it is one.
+    /// Return the integer if this value is `Value::Int`.
     pub(crate) const fn as_int(&self) -> Option<i64> {
         match self {
             Self::Int(i) => Some(*i),
@@ -188,7 +188,7 @@ impl<'a> Gguf<'a> {
             let offset = r.len()?;
             tensors.insert(name, TensorInfo { dims, kind, offset });
         }
-        // A negative alignment puts the data past the end of any file, as the check below finds.
+        // Negative alignments map to `usize::MAX` and fail the bounds check below.
         let alignment = usize::try_from(
             metadata
                 .get("general.alignment")
@@ -235,7 +235,7 @@ impl<'a> Gguf<'a> {
     }
 }
 
-/// The number of values `dims` hold, unless it is past any size.
+/// Checked product of `dims`.
 fn product(dims: &[usize]) -> Option<usize> {
     dims.iter()
         .try_fold(1_usize, |count, &dim| count.checked_mul(dim))
@@ -441,7 +441,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixed_size_reads_return_exact_bytes_and_leave_the_cursor_on_truncation() {
+    fn reader_exact_and_truncated() {
         let mut reader = Reader {
             bytes: &[1, 2, 3, 4, 5],
             at: 0,
@@ -469,9 +469,9 @@ mod tests {
             .collect()
     }
 
-    /// Every type decodes to the bits gguf-py decodes it to (`quant/make_ggml_fixture.py`).
+    /// Every supported ggml type matches `gguf-py` bit-for-bit (`fixtures/ggml.json`).
     #[test]
-    fn every_type_decodes_as_gguf_py_does() {
+    fn dequant_matches_gguf_py() {
         let cases: Vec<Case> = serde_json::from_str(include_str!("../fixtures/ggml.json")).unwrap();
         assert_eq!(cases.len(), 10);
         for case in cases {
@@ -493,7 +493,7 @@ mod tests {
         clippy::little_endian_bytes,
         reason = "a GGUF file is little-endian by specification"
     )]
-    fn a_minimal_file_parses() {
+    fn parses_minimal_gguf() {
         let mut f = b"GGUF".to_vec();
         f.extend(3_u32.to_le_bytes());
         f.extend(1_u64.to_le_bytes());
@@ -549,7 +549,7 @@ mod tests {
         clippy::little_endian_bytes,
         reason = "a GGUF file is little-endian by specification"
     )]
-    fn an_array_of_arrays_is_refused_rather_than_read_to_any_depth() {
+    fn rejects_nested_arrays() {
         let mut f = header(0, 1);
         text(&mut f, "a");
         for kind in [9_u32, 9] {
@@ -568,7 +568,7 @@ mod tests {
         clippy::little_endian_bytes,
         reason = "a GGUF file is little-endian by specification"
     )]
-    fn an_alignment_of_zero_is_refused() {
+    fn rejects_zero_alignment() {
         let mut f = header(0, 1);
         text(&mut f, "general.alignment");
         f.extend(4_u32.to_le_bytes());
@@ -581,7 +581,7 @@ mod tests {
         clippy::little_endian_bytes,
         reason = "a GGUF file is little-endian by specification"
     )]
-    fn dimensions_past_any_size_are_refused() {
+    fn rejects_overflowing_dims() {
         let huge = 1_u64 << 32;
         let mut f = header(1, 0);
         text(&mut f, "w");

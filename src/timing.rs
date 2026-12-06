@@ -9,14 +9,14 @@
 use crate::super_timing::BeatKind;
 use crate::tokenizer::{Event, TIME_SHIFT};
 
-/// An uninherited osu! timing point: where a tempo and a meter start.
+/// Uninherited osu! timing point defining a tempo and time signature.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct TimingPoint {
-    /// When the timing point is, in whole microseconds from the start of the audio.
+    /// Offset from the start of the audio in whole microseconds.
     pub offset_us: i64,
-    /// Milliseconds a beat lasts.
+    /// Beat duration in milliseconds.
     pub ms_per_beat: f64,
-    /// Beats a bar holds.
+    /// Time signature numerator (beats per bar).
     pub meter: i64,
 }
 
@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn a_steady_grid_is_one_timing_point_at_a_round_bpm() {
+    fn steady_grid_rounds_bpm() {
         let beats: Vec<(i32, &str)> = (0..32)
             .map(|i| {
                 (
@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tempo_change_starts_a_new_timing_point() {
+    fn tempo_change_adds_timing_point() {
         let mut beats: Vec<(i32, &str)> = (0..16)
             .map(|i| (1000 + i * 500, if i % 4 == 0 { "measure" } else { "beat" }))
             .collect();
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn beats_before_the_first_explicit_timing_point_still_seed_the_initial_section() {
+    fn beats_before_first_redline_seed_initial_point() {
         let mut beats: Vec<(i32, &str)> = (0..8)
             .map(|i| (1000 + i * 500, if i % 4 == 0 { "measure" } else { "beat" }))
             .collect();
@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn three_beats_to_a_bar_set_the_meter() {
+    fn three_four_meter() {
         let beats: Vec<(i32, &str)> = (0..12)
             .map(|i| (500 + i * 600, if i % 3 == 0 { "measure" } else { "beat" }))
             .collect();
@@ -516,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn fractional_beat_lengths_print_as_python_does() {
+    fn fractional_mpb_format() {
         assert_eq!(
             osu(&TimingPoint::new(1_500, 60_000.0 / 180.0, 4)),
             "1,333.3333333333333,4,2,-1,100,1,0"

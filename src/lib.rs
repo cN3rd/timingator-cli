@@ -1,14 +1,11 @@
-//! Song timing from audio: Mapperatorinator's super timing generator in Rust, running the V32
-//! model in burn.
+//! Mapperatorinator V32 super timing generator in Rust using burn.
 //!
-//! A port of the timing part of OliBomby/Mapperatorinator (MIT). The model hears 16.4 seconds
-//! of audio at a time and writes beat, measure and timing point events for it. Super timing
-//! makes many passes over the song, each with the audio shifted by a random offset so the
-//! windows split it in different places, and fuses the events into one beat grid, which becomes
-//! osu! timing points.
+//! Ported from OliBomby/Mapperatorinator (MIT). Runs the V32 model over 16.4 s audio windows
+//! across multiple randomly shifted passes, fuses predicted beat, measure, and timing-point events
+//! into a single beat grid, and converts the grid into osu! timing points.
 //!
-//! [`Timer`] runs it on the graphics card or the CPU behind an API that names no burn type, so
-//! nothing past this crate depends on burn.
+//! [`Timer`] executes on GPU (`wgpu`) or CPU (`flex`) while keeping burn types private to this
+//! crate.
 
 mod audio;
 mod generate;
@@ -27,50 +24,41 @@ use burn::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
 use burn::tensor::DeviceKind;
 use burn::tensor::wgpu::wgpu::DeviceType;
 
-#[expect(
-    clippy::pub_use,
-    clippy::useless_attribute,
-    reason = "the facade hands on the port's sample rate, timing points, and WAV audio helpers"
-)]
-pub use crate::audio::SAMPLE_RATE;
 use crate::audio::{WINDOW_MS, truncated_ms};
 use crate::generate::{Conditions, Window};
 use crate::model::Model;
 use crate::super_timing::fuse;
 use crate::timing::TimingBuilder;
-#[expect(
-    clippy::pub_use,
-    clippy::useless_attribute,
-    reason = "the facade hands on the port's sample rate, timing points, and WAV audio helpers"
-)]
-pub use crate::timing::TimingPoint;
 use crate::tokenizer::{Event, Tokenizer};
 #[expect(
     clippy::pub_use,
     clippy::useless_attribute,
-    reason = "the facade hands on the port's sample rate, timing points, and WAV audio helpers"
+    reason = "re-export public sample rate, timing point, and WAV helpers at crate root"
 )]
-pub use crate::wav::{Mono, read_wav};
+pub use crate::{
+    audio::SAMPLE_RATE,
+    timing::TimingPoint,
+    wav::{Mono, read_wav},
+};
 
-/// How super timing runs.
+/// Super timing execution parameters.
 #[derive(Clone, Debug)]
 pub(crate) struct Options {
-    /// Passes over the song; upstream's `timer_iterations`.
+    /// Number of shifted passes over the song (`timer_iterations`).
     pub iterations: usize,
-    /// How clearly one beat length must lead near a peak to set its tempo; higher values give
-    /// fewer tempo changes. Upstream's `timer_bpm_threshold`.
+    /// Minimum histogram share for a beat length to set local BPM (`timer_bpm_threshold`).
     pub bpm_threshold: f64,
-    /// Milliseconds a beat may be off the grid before a new timing point; `timing_leniency`.
+    /// Maximum deviation in milliseconds before inserting a new timing point (`timing_leniency`).
     pub leniency: f64,
-    /// Windows decoded at once.
+    /// Decoder batch size in windows.
     pub batch: usize,
-    /// Windows encoded at once.
+    /// Encoder batch size in windows.
     pub encoder_batch: usize,
-    /// Seed of the pass offsets.
+    /// PRNG seed for pass offsets.
     pub seed: u64,
-    /// The pass offsets in milliseconds, instead of drawing them from `seed`.
+    /// Explicit pass offsets in milliseconds (overrides `seed` when set).
     pub offsets: Option<Vec<i64>>,
-    /// What the prompt tells the model about the beatmap.
+    /// Beatmap conditioning metadata included in each prompt.
     pub conditions: Conditions,
 }
 
@@ -190,22 +178,22 @@ pub(crate) fn run(
     .generate_timing(&grid))
 }
 
-/// Where the model runs.
+/// Inference backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
-    /// The graphics card, through wgpu.
+    /// GPU via `wgpu`.
     Gpu,
-    /// The CPU, through flex.
+    /// CPU via `flex`.
     Cpu,
 }
 
-/// Mapperatorinator's timing model and its tokenizer, ready to time songs.
+/// Loaded V32 timing model and tokenizer.
 pub struct Timer {
-    /// The model, on `device`.
+    /// Model weights on `device`.
     model: Model,
-    /// Where the model runs.
+    /// Active inference backend.
     device: Device,
-    /// The tokenizer the model's GGUF file holds.
+    /// Checkpoint tokenizer read from GGUF metadata.
     tokenizer: Tokenizer,
 }
 
@@ -218,11 +206,11 @@ impl std::fmt::Debug for Timer {
 }
 
 impl Timer {
-    /// The model and tokenizer in `gguf`, the model's file, loaded on `device`.
+    /// Load the V32 model and tokenizer from GGUF bytes onto `device`.
     ///
     /// # Errors
     ///
-    /// When `gguf` is not the model's file.
+    /// Returns an error if `gguf` is invalid or missing tokenizer metadata.
     pub fn load(gguf: &[u8], device: Device) -> Result<Self> {
         let tokenizer = gguf::Gguf::parse(gguf)?
             .metadata
@@ -245,13 +233,13 @@ impl Timer {
         })
     }
 
-    /// The timing points of `audio`, brought to the rate the model hears and divided by its peak
-    /// here. `progress` reports decoded windows and returns false to cancel between batches.
+    /// Generate osu! timing points for `audio`, resampling to [`SAMPLE_RATE`] and peak-normalizing
+    /// internally. `progress` receives `(done, total)` windows and returns `false` to cancel
+    /// between batches.
     ///
     /// # Errors
     ///
-    /// When the audio will not resample to the model's rate, the model fails, or the callback
-    /// cancels the search.
+    /// Returns an error if resampling fails, inference fails, or `progress` cancels execution.
     pub fn run(
         &self,
         audio: &Mono,
@@ -267,10 +255,9 @@ impl Timer {
     }
 }
 
-/// `audio` as the model hears it: mono at [`SAMPLE_RATE`], divided by its peak so the loudest
-/// sample sits at one. Silence is left alone, having no peak to divide by.
+/// Resample `audio` to [`SAMPLE_RATE`] and peak-normalize non-silent audio to `1.0`.
 fn heard(audio: &Mono) -> Result<Vec<f32>> {
-    let rate = u32::try_from(SAMPLE_RATE).context("the model's sample rate does not fit")?;
+    let rate = u32::try_from(SAMPLE_RATE).context("model sample rate out of range")?;
     let rate =
         NonZeroU32::new(rate).with_context(|| format!("invalid model sample rate: {rate}"))?;
     let mut samples = audio.resampled(rate)?.into_samples();
@@ -293,8 +280,8 @@ fn enable_kernel_cache() {
     let _: bool = CubeClRuntimeConfig::try_set(config.override_from_env());
 }
 
-/// Whether wgpu finds a graphics card, rather than none or a software renderer that would be
-/// slower than the CPU backend. Asking sets the device up, so ask once.
+/// Returns `true` if `wgpu` finds a hardware GPU (excluding software/CPU adapters). Initializes
+/// the `wgpu` device on first call.
 #[must_use]
 pub fn graphics_card() -> bool {
     enable_kernel_cache();
@@ -303,7 +290,7 @@ pub fn graphics_card() -> bool {
         .is_ok_and(|(_, setup)| setup.adapter.get_info().device_type != DeviceType::Cpu)
 }
 
-/// Decode batches until the host stops the search, never beginning another batch after cancel.
+/// Decode batches until completion or cancellation between chunks.
 fn decode_batches(
     jobs: &[(usize, usize)],
     batch: usize,
@@ -330,39 +317,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bytes_that_are_not_the_model_s_file_are_refused() {
+    fn rejects_invalid_gguf() {
         Timer::load(b"not a gguf file", Device::Cpu).unwrap_err();
         Timer::load(&[], Device::Cpu).unwrap_err();
     }
 
     #[test]
-    fn audio_the_model_hears_is_at_its_rate_and_divided_by_its_peak() {
+    fn heard_resamples_and_normalizes() {
         let rate = u32::try_from(SAMPLE_RATE).unwrap();
         let at = |hz: u32, samples: Vec<f32>| Mono::new(NonZeroU32::new(hz).unwrap(), samples);
 
         let loud = heard(&at(rate, vec![0.0, 0.25, -0.5, 0.125])).unwrap();
         let peak = loud.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
-        assert!(
-            (peak - 1.0).abs() < 1e-6,
-            "loudest sample sits at one: {peak}"
-        );
+        assert!((peak - 1.0).abs() < 1e-6, "expected unit peak: {peak}");
 
-        // Silence has no peak to divide by, so it must come back as silence rather than NaN.
+        // Silence has zero peak and must stay finite zero rather than dividing by zero.
         let quiet = heard(&at(rate, vec![0.0; 64])).unwrap();
-        assert!(quiet.iter().all(|s| s.abs() < 1e-6), "silence stays silent");
-        assert!(quiet.iter().all(|s| s.is_finite()), "no sample is NaN");
+        assert!(quiet.iter().all(|s| s.abs() < 1e-6 && s.is_finite()));
 
-        // Audio at another rate is brought to the model's, so the caller never has to.
         let resampled = heard(&at(rate * 2, vec![0.0; 4096])).unwrap();
         assert!(
             resampled.len() < 4096,
-            "halving the rate halves the samples: {}",
+            "expected halved sample count, got {}",
             resampled.len()
         );
     }
 
     #[test]
-    fn offsets_repeat_for_a_seed_and_stay_within_half_a_window() {
+    fn offsets_deterministic_and_bounded() {
         let o = Options {
             seed: 7,
             ..Options::default()
@@ -378,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_stops_before_another_window_batch() {
+    fn cancel_stops_before_next_batch() {
         let mut decoded = 0;
         let result = decode_batches(
             &[(0, 0), (0, 1), (0, 2)],
@@ -394,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_before_first_window_does_no_inference() {
+    fn cancel_before_first_batch_skips_decode() {
         let mut decoded = 0;
         let result = decode_batches(
             &[(0, 0)],
@@ -410,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn no_windows_do_not_report_an_undefined_progress_fraction() {
+    fn empty_jobs_skip_progress_and_decode() {
         let result = decode_batches(
             &[],
             1,

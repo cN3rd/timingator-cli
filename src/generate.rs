@@ -163,28 +163,28 @@ impl Sampler {
     }
 }
 
-/// One batch row owns the fate of its token stream.
+/// Per-row decoding state.
 enum Row {
-    /// Still collecting tokens written since this row's prompt.
+    /// Collecting tokens generated after the prompt.
     Running(Vec<u32>),
-    /// Timing context closed; the tokens can be published.
+    /// Closed by `timing_eos`.
     Complete(Vec<u32>),
-    /// Sequence ended without a completed timing context.
+    /// Terminated by `EOS` before `timing_eos`.
     Aborted,
 }
 
 impl Row {
-    /// Start a fresh row.
+    /// New unfinished row.
     const fn new() -> Self {
         Self::Running(Vec::new())
     }
 
-    /// Whether this row has closed its timing context or aborted.
+    /// Returns `true` once this row hits `timing_eos` or `EOS`.
     const fn is_finished(&self) -> bool {
         !matches!(self, Self::Running(_))
     }
 
-    /// Take one selected token, closing the row on its timing end or sequence end.
+    /// Append `token`, closing the row on `timing_eos` or aborting on `EOS`.
     fn push(&mut self, token: u32, timing_eos: u32) {
         let Self::Running(tokens) = self else {
             return;
@@ -197,7 +197,7 @@ impl Row {
         }
     }
 
-    /// Publish only a completed timing context, not a partial or aborted row.
+    /// Return completed timing tokens, or `None` if still running or aborted.
     fn into_tokens(self) -> Option<Vec<u32>> {
         match self {
             Self::Complete(tokens) => Some(tokens),
@@ -222,8 +222,7 @@ fn decode_batch_size(real_batch: usize, target_batch: usize, is_cpu: bool) -> us
     }
 }
 
-/// The tokens each window's decoding wrote after its prompt, through the timing context's end
-/// token, or `None` when it stopped without one.
+/// Decode each window after its prompt through `timing_eos`, returning `None` if a row aborts.
 #[expect(
     clippy::indexing_slicing,
     reason = "a nonempty batch has one prompt per window"
@@ -381,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn a_time_shift_before_the_last_is_never_picked_and_sos_resets_the_floor() {
+    fn monotonic_time_shift_mask_and_sos_reset() {
         let device = Device::flex();
         // Tokens 2..6 are time shifts; token 1 is SOS and token 0 is another non-shift token.
         let mut sampler = Sampler::new(2, 6, (2, 6), &[SOS], &device).unwrap();
@@ -476,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn ties_go_to_the_first_token() {
+    fn argmax_ties_pick_first() {
         let device = Device::flex();
         let mut sampler = Sampler::new(1, 3, (0, 0), &[SOS], &device).unwrap();
         assert_eq!(
@@ -486,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn timing_eos_completes_the_row_and_later_tokens_are_ignored() {
+    fn row_completes_on_timing_eos() {
         let mut row = Row::new();
         row.push(12, 21);
         row.push(21, 21);
@@ -510,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn times_are_absolute_and_centred_on_their_step() {
+    fn events_offset_by_frame_time_and_half_step() {
         let t = Tokenizer::from_json(
             r#"{"offset": 9, "context_sos": {"timing": 3}, "context_eos": {"timing": 4},
             "event_ranges": [{"type": "t", "min_value": 0, "max_value": 1637}, {"type": "beat", "min_value": 0, "max_value": 0}],

@@ -358,13 +358,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tokenizer_without_circle_size_classes_is_refused() {
+    fn rejects_zero_cs_classes() {
         let none = JSON.replace(r#""num_cs_classes": 21"#, r#""num_cs_classes": 0"#);
         Tokenizer::from_json(&none).unwrap_err();
     }
 
     #[test]
-    fn tokens_count_up_from_the_offset_through_the_output_then_input_ranges() {
+    fn encodes_and_decodes_ranges() {
         let t = tokenizer();
         assert_eq!(t.encode("t", 0).unwrap(), 9);
         assert_eq!(t.encode("beat", 0).unwrap(), 1647);
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn song_position_is_a_percentage_with_ends_of_its_own() {
+    fn song_position_endpoints_and_percent() {
         let t = tokenizer();
         assert_eq!(
             t.encode_song_position(0.0, 100.0).unwrap(),
