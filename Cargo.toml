@@ -75,5 +75,38 @@ overflow-checks = true
 [profile.dist]
 inherits = "release"
 strip = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+
+# Size-optimize cold dependency crates (shader IR builders, SQLite cache, compilers) while
+# keeping hot CPU compute and audio DSP crates at opt-level 3.
+[profile.dist.package."*"]
+opt-level = "s"
+overflow-checks = false
+
+[profile.dist.package.burn-flex]
+opt-level = 3
+[profile.dist.package.gemm]
+opt-level = 3
+[profile.dist.package.gemm-common]
+opt-level = 3
+[profile.dist.package.gemm-f32]
+opt-level = 3
+[profile.dist.package.gemm-f16]
+opt-level = 3
+[profile.dist.package.macerator]
+opt-level = 3
+[profile.dist.package.pulp]
+opt-level = 3
+[profile.dist.package.rayon]
+opt-level = 3
+[profile.dist.package.rayon-core]
+opt-level = 3
+[profile.dist.package.half]
+opt-level = 3
+[profile.dist.package.rustfft]
+opt-level = 3
+[profile.dist.package.realfft]
+opt-level = 3
+[profile.dist.package.rubato]
+opt-level = 3
