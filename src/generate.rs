@@ -206,6 +206,22 @@ impl Row {
     }
 }
 
+/// Minimum decoder batch size on GPU backends.
+// ponytail: burn 0.23.0-pre.3's cubek-matmul FewRows (M <= 8) PlaneShuffleMatmulKernel hangs on
+// wgpu/Vulkan (NVIDIA Xid 109) for M in 3..=8 and adds per-size autotune stalls; padding GPU
+// batches avoids FewRows and reuses one set of tuned kernels. Drop once upstream fixes it.
+const MIN_GPU_DECODE_BATCH: usize = 16;
+
+/// Effective decoder batch size: unchanged on CPU, padded on GPU to avoid `FewRows` and tail
+/// autotuning.
+fn decode_batch_size(real_batch: usize, target_batch: usize, is_cpu: bool) -> usize {
+    if is_cpu {
+        real_batch
+    } else {
+        real_batch.max(target_batch.max(MIN_GPU_DECODE_BATCH))
+    }
+}
+
 /// The tokens each window's decoding wrote after its prompt, through the timing context's end
 /// token, or `None` when it stopped without one.
 #[expect(
@@ -221,35 +237,58 @@ pub(crate) fn decode(
     t: &Tokenizer,
     c: &Conditions,
     windows: &[Window<'_>],
+    target_batch: usize,
     encoder_batch: usize,
 ) -> Result<Vec<Option<Vec<u32>>>> {
     if windows.is_empty() {
         return Ok(Vec::new());
     }
-    let batch = windows.len();
+    let real_batch = windows.len();
     let device = model.device();
+    let is_cpu = *device == Device::flex();
+    let batch = decode_batch_size(real_batch, target_batch, is_cpu);
     let timing_eos = t.context_eos("timing")?;
     let shifts = t.range(TIME_SHIFT)?;
 
+    let enc_chunk_target = encoder_batch.max(1);
     let mut encoded = Vec::new();
-    for chunk in windows.chunks(encoder_batch.max(1)) {
-        let samples: Vec<f32> = chunk
-            .iter()
-            .flat_map(|w| w.samples.iter().copied())
-            .collect();
-        let samples =
-            Tensor::<2>::from_data(TensorData::new(samples, [chunk.len(), WINDOW]), device);
-        encoded.push(model.encode(samples));
+    for chunk in windows.chunks(enc_chunk_target) {
+        let real_chunk = chunk.len();
+        let pad_chunk = if is_cpu || real_chunk >= enc_chunk_target {
+            real_chunk
+        } else {
+            enc_chunk_target
+        };
+        let mut samples: Vec<f32> = Vec::with_capacity(pad_chunk * WINDOW);
+        for w in chunk {
+            samples.extend_from_slice(w.samples);
+        }
+        for _ in real_chunk..pad_chunk {
+            samples.extend_from_slice(chunk[0].samples);
+        }
+        let samples = Tensor::<2>::from_data(TensorData::new(samples, [pad_chunk, WINDOW]), device);
+        let out = model.encode(samples);
+        encoded.push(if pad_chunk > real_chunk {
+            out.narrow(0, 0, real_chunk)
+        } else {
+            out
+        });
     }
-    let encoded = Tensor::cat(encoded, 0);
+    let mut encoded = Tensor::cat(encoded, 0);
 
-    let prompts = windows
+    let mut prompts = windows
         .iter()
         .map(|w| prompt(t, c, w.frame_time, w.song_length))
         .collect::<Result<Vec<_>>>()?;
     let len = prompts[0].len();
     if prompts.iter().any(|p| p.len() != len) {
         bail!("prompts of one batch differ in length");
+    }
+    if batch > real_batch {
+        let pad = batch - real_batch;
+        let extra = encoded.clone().narrow(0, 0, 1).repeat_dim(0, pad);
+        encoded = Tensor::cat(vec![encoded, extra], 0);
+        prompts.resize(batch, prompts[0].clone());
     }
     let flat: Vec<u32> = prompts.concat();
     let max_new = model.max_target_positions.saturating_sub(len);
@@ -281,12 +320,13 @@ pub(crate) fn decode(
                     row.push(token, timing_eos);
                 }
             }
-            if rows.iter().all(Row::is_finished) || is_last {
+            if rows.iter().take(real_batch).all(Row::is_finished) || is_last {
                 break;
             }
         }
         logits = model.step(&mut cache, next);
     }
+    rows.truncate(real_batch);
     Ok(rows.into_iter().map(Row::into_tokens).collect())
 }
 
@@ -392,6 +432,47 @@ mod tests {
             ),
             vec![2, 3]
         );
+    }
+
+    #[test]
+    fn gpu_decode_batch_size_pads_small_batches_and_cpu_does_not() {
+        for real in 1..=16 {
+            assert_eq!(decode_batch_size(real, 16, true), real);
+            assert_eq!(decode_batch_size(real, 16, false), MIN_GPU_DECODE_BATCH);
+        }
+        assert_eq!(decode_batch_size(3, 4, false), MIN_GPU_DECODE_BATCH);
+        assert_eq!(decode_batch_size(20, 16, false), 20);
+        assert_eq!(decode_batch_size(8, 32, false), 32);
+    }
+
+    #[test]
+    fn padded_sampler_rows_do_not_affect_real_rows() {
+        let device = Device::flex();
+        let real_batch = 2;
+        let padded_batch = 4;
+        let mut sampler = Sampler::new(padded_batch, 6, (2, 6), &[SOS], &device).unwrap();
+        let step1 = pick_one(
+            &mut sampler,
+            &[
+                &[0.0, 0.0, 0.0, 0.0, 9.0, 0.0],
+                &[0.0, 0.0, 9.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 9.0],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 9.0],
+            ],
+            &device,
+        );
+        assert_eq!(&step1[..real_batch], &[4, 2]);
+        let step2 = pick_one(
+            &mut sampler,
+            &[
+                &[0.0, 0.0, 9.0, 8.0, 1.0, 0.0],
+                &[0.0, 0.0, 0.0, 9.0, 1.0, 0.0],
+                &[0.0, 0.0, 9.0, 0.0, 0.0, 1.0],
+                &[0.0, 0.0, 9.0, 0.0, 0.0, 1.0],
+            ],
+            &device,
+        );
+        assert_eq!(&step2[..real_batch], &[4, 3]);
     }
 
     #[test]

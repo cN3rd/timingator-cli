@@ -166,6 +166,7 @@ pub(crate) fn run(
             tokenizer,
             &options.conditions,
             &windows,
+            options.batch,
             options.encoder_batch,
         )
     })?;
