@@ -23,6 +23,7 @@ mod wav;
 use std::num::NonZeroU32;
 
 use anyhow::{Context, Result};
+use burn::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
 use burn::tensor::DeviceKind;
 use burn::tensor::wgpu::wgpu::DeviceType;
 
@@ -230,7 +231,10 @@ impl Timer {
             .context("no timingator.tokenizer")?;
         let tokenizer = Tokenizer::from_json(&tokenizer)?;
         let backend = match device {
-            Device::Gpu => burn::tensor::Device::wgpu(DeviceKind::DefaultDevice),
+            Device::Gpu => {
+                enable_kernel_cache();
+                burn::tensor::Device::wgpu(DeviceKind::DefaultDevice)
+            }
             Device::Cpu => burn::tensor::Device::flex(),
         };
         let model = Model::load(gguf, &backend)?;
@@ -281,10 +285,19 @@ fn heard(audio: &Mono) -> Result<Vec<f32>> {
     Ok(samples)
 }
 
+/// Enable `CubeCL`'s persistent compiled-kernel cache so Vulkan SPIR-V shaders are not recompiled
+/// on every process start. No-op if the application configured `CubeCL` first.
+fn enable_kernel_cache() {
+    let mut config = CubeClRuntimeConfig::default();
+    config.compilation.cache = true;
+    let _: bool = CubeClRuntimeConfig::try_set(config.override_from_env());
+}
+
 /// Whether wgpu finds a graphics card, rather than none or a software renderer that would be
 /// slower than the CPU backend. Asking sets the device up, so ask once.
 #[must_use]
 pub fn graphics_card() -> bool {
+    enable_kernel_cache();
     burn::tensor::Device::wgpu_options()
         .init_with_setup()
         .is_ok_and(|(_, setup)| setup.adapter.get_info().device_type != DeviceType::Cpu)
